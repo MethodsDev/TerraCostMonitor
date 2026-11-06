@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terra Cost Monitor</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f7; --surface: #fcfcfb; --surface-2: #f3f2ef;
+  --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
+  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10);
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a;
+  --good: #0ca30c; --good-text: #006300; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b;
+  --accent: #2a78d6;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface: #1a1a19; --surface-2: #232321;
+    --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --good-text: #0ca30c; --accent: #3987e5;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0d0d0d; --surface: #1a1a19; --surface-2: #232321;
+  --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
+  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --good-text: #0ca30c; --accent: #3987e5;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.wrap { max-width: 1280px; margin: 0 auto; padding: 20px 16px 48px; }
+header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: end; justify-content: space-between; margin-bottom: 16px; }
+h1 { font-size: 20px; margin: 0; font-weight: 650; }
+.sub { color: var(--ink-2); font-size: 13px; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }
+.seg button { border: 0; background: none; color: var(--ink-2); padding: 6px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+.seg button:hover { background: var(--surface-2); }
+.seg button.on { background: var(--ink); color: var(--surface); font-weight: 600; }
+select, input[type=date], input[type=search], button.btn { font: inherit; font-size: 13px; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px; padding: 5px 8px; }
+button.btn { cursor: pointer; } button.btn:hover { background: var(--surface-2); }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+.grid { display: grid; gap: 16px; }
+.kpis { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); margin-bottom: 16px; }
+.kpi .label { color: var(--ink-2); font-size: 12px; }
+.kpi .value { font-size: 26px; font-weight: 650; margin-top: 2px; letter-spacing: -0.01em; }
+.kpi .note { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.up { color: var(--critical); } .down { color: var(--good-text); }
+.two { grid-template-columns: 3fr 2fr; margin-bottom: 16px; }
+@media (max-width: 900px) { .two { grid-template-columns: 1fr; } }
+.card h2 { font-size: 14px; margin: 0 0 2px; font-weight: 650; }
+.card .hint { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+.chartbox { position: relative; height: 300px; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); margin-bottom: 8px; }
+.legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+.tablehead { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.tablewrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--ink-2); font-weight: 600; font-size: 12px; cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--surface); }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+th .arr { color: var(--muted); }
+tbody tr { cursor: pointer; } tbody tr:hover { background: var(--surface-2); }
+tbody tr.sel { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+td a { color: var(--accent); text-decoration: none; } td a:hover { text-decoration: underline; }
+.bar { display: flex; height: 8px; width: 90px; border-radius: 4px; overflow: hidden; background: var(--surface-2); gap: 1px; }
+.bar span { display: block; height: 100%; }
+.pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); }
+.pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.pill.running::before { background: var(--good); } .pill.warn::before { background: var(--warning); } .pill.bad::before { background: var(--critical); }
+.muted { color: var(--muted); }
+.err { background: color-mix(in srgb, var(--critical) 12%, var(--surface)); border: 1px solid var(--critical); border-radius: 10px; padding: 10px 14px; margin-bottom: 16px; display: none; }
+.loading { opacity: .5; transition: opacity .2s; }
+.tip { position: fixed; pointer-events: none; z-index: 10; background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.12); display: none; }
+footer { color: var(--muted); font-size: 12px; margin-top: 20px; }
+.sel-chip { display: none; font-size: 12px; margin-left: 8px; }
+.sel-chip button { border: 0; background: var(--surface-2); color: var(--ink-2); border-radius: 6px; padding: 1px 6px; cursor: pointer; font: inherit; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Terra Cost Monitor</h1>
+      <div class="sub">Billing project <select id="bp"></select> · data via Terra spend report (GCP billing export)</div>
+    </div>
+    <div class="controls">
+      <div class="seg" id="presets">
+        <button data-p="7">7d</button><button data-p="30">30d</button><button data-p="mtd">MTD</button>
+        <button data-p="lastm">Last month</button><button data-p="90">90d</button>
+        <button data-p="180">6mo</button><button data-p="365">1y</button>
+      </div>
+      <input type="date" id="start"> <span class="muted">→</span> <input type="date" id="end">
+      <button class="btn" id="refresh" title="Bypass cache and re-fetch from Terra">↻ Refresh</button>
+    </div>
+  </header>
+
+  <div class="err" id="err"></div>
+
+  <div class="grid kpis" id="kpis"></div>
+
+  <div class="grid two">
+    <div class="card">
+      <h2>Daily spend <span class="sel-chip" id="selchip"></span></h2>
+      <div class="hint" id="dailyhint">Cost (before credits) by category. The most recent ~2 days are incomplete (billing export lag).</div>
+      <div class="legend" id="dailyLegend"></div>
+      <div class="chartbox"><canvas id="daily"></canvas></div>
+    </div>
+    <div class="card">
+      <h2>Top workspaces</h2>
+      <div class="hint">Cost (before credits) in period, by category. Click a bar to drill in.</div>
+      <div class="legend" id="topLegend"></div>
+      <div class="chartbox"><canvas id="top"></canvas></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <div class="tablehead">
+      <div><h2>Workspaces</h2><div class="hint" style="margin:0">Click a row to show its daily spend above. Uncheck “hide $0” to see idle workspaces.</div></div>
+      <div class="controls">
+        <label class="sub"><input type="checkbox" id="hideZero" checked> hide $0</label>
+        <input type="search" id="q" placeholder="Filter workspace / creator…">
+        <button class="btn" id="csv">Export CSV</button>
+      </div>
+    </div>
+    <div class="tablewrap"><table id="wsTable"><thead></thead><tbody></tbody></table></div>
+  </div>
+
+  <div class="card">
+    <h2>Cloud environments &amp; persistent disks</h2>
+    <div class="hint">From Leonardo, limited to resources <b>visible to you</b> in this billing project's workspaces. Stopped runtimes and detached disks still incur storage charges.</div>
+    <div class="tablewrap"><table id="resTable"><thead></thead><tbody></tbody></table></div>
+  </div>
+
+  <footer id="foot"></footer>
+</div>
+<div class="tip" id="tip"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const CAT_ORDER = ["Compute", "Storage", "Other"];
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const catColor = c => css({Compute: "--s1", Storage: "--s2", Other: "--s3"}[c] || "--muted");
+const fmt$ = (n, d) => (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString(undefined, {minimumFractionDigits: d ?? 2, maximumFractionDigits: d ?? 2});
+const fmtK = n => Math.abs(n) >= 1000 ? "$" + (n/1000).toFixed(n >= 10000 ? 0 : 1) + "k" : "$" + n.toFixed(0);
+const iso = d => d.toISOString().slice(0, 10);
+const addDays = (s, n) => { const d = new Date(s + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return iso(d); };
+const daysBetween = (a, b) => Math.round((new Date(b + "T00:00:00Z") - new Date(a + "T00:00:00Z")) / 864e5) + 1;
+const shortDate = s => new Date(s + "T00:00:00Z").toLocaleDateString(undefined, {month: "short", day: "numeric", timeZone: "UTC"});
+const who = e => (e || "—").split("@")[0];
+const P = () => "project=" + encodeURIComponent(state.cfg.billingProject);
+const ago = s => { if (!s) return "—"; const d = (Date.now() - new Date(s)) / 864e5; return d < 1 ? "today" : d < 60 ? Math.floor(d) + "d ago" : d < 730 ? Math.floor(d/30) + "mo ago" : (d/365).toFixed(1) + "y ago"; };
+
+const state = { cfg: null, spend: null, prev: null, wsMeta: [], res: null, sel: null, sort: {k: "cost", dir: -1}, preset: "30" };
+let dailyChart, topChart;
+
+async function api(path) {
+  const r = await fetch(path); const j = await r.json();
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+function showErr(e) { const el = $("#err"); el.style.display = e ? "block" : "none"; el.textContent = e ? "⚠ " + e : ""; }
+
+function rangeFor(p) {
+  const today = state.cfg.today, y = addDays(today, -1);
+  if (p === "mtd") return [today.slice(0, 8) + "01", y < today.slice(0, 8) + "01" ? today : y];
+  if (p === "lastm") { const first = today.slice(0, 8) + "01"; const end = addDays(first, -1); return [end.slice(0, 8) + "01", end]; }
+  const n = +p; return [addDays(y, -(n - 1)), y];
+}
+
+async function load(refresh) {
+  const start = $("#start").value, end = $("#end").value;
+  if (!start || !end || end < start) return showErr("Invalid date range");
+  showErr(null); document.body.classList.add("loading");
+  const n = daysBetween(start, end);
+  const pEnd = addDays(start, -1), pStart = addDays(pEnd, -(n - 1));
+  const r = refresh ? "&refresh=1" : "";
+  try {
+    const [spend, prev, ws] = await Promise.all([
+      api(`/api/spend?${P()}&start=${start}&end=${end}${r}`),
+      api(`/api/spend?${P()}&start=${pStart}&end=${pEnd}${r}`).catch(() => null),
+      api(`/api/workspaces?${P()}${r}`)]);
+    Object.assign(state, {spend, prev, wsMeta: ws});
+    if (state.sel && !spend.workspaces.find(w => w.googleProject === state.sel)) state.sel = null;
+    renderAll();
+  } catch (e) { showErr(e.message); }
+  document.body.classList.remove("loading");
+  $("#resTable tbody").innerHTML = `<tr><td class="muted">Loading…</td></tr>`;
+  api(`/api/resources?${P()}${r}`).then(res => { state.res = res; renderRes(); })
+    .catch(e => { $("#resTable tbody").innerHTML = `<tr><td class="muted">Could not load: ${e.message}</td></tr>`; });
+}
+
+function mergedWorkspaces() {
+  const byP = new Map(state.spend.workspaces.map(w => [w.googleProject, {...w}]));
+  for (const m of state.wsMeta) {
+    const w = byP.get(m.googleProject) || {googleProject: m.googleProject, name: m.name, cost: 0, credits: 0, cats: {}, daily: {}};
+    Object.assign(w, {name: m.name, createdBy: m.createdBy, createdDate: m.createdDate, lastModified: m.lastModified, accessLevel: m.accessLevel, live: true});
+    byP.set(m.googleProject, w);
+  }
+  return [...byP.values()];
+}
+
+function renderAll() { renderKpis(); renderDaily(); renderTop(); renderTable(); renderFoot(); }
+
+function renderKpis() {
+  const s = state.spend, t = s.total, n = s.daily.length;
+  const net = t.cost + t.credits;
+  // run-rate: last 7 days excluding the 2 most recent (incomplete) days
+  const cutoff = addDays(state.cfg.today, -2);
+  const complete = s.daily.filter(d => d.date < cutoff).slice(-7);
+  const rate = complete.length ? complete.reduce((a, d) => a + d.cost, 0) / complete.length : 0;
+  let delta = "";
+  if (state.prev) {
+    const p = state.prev.total.cost, ch = p ? (t.cost - p) / p * 100 : 0;
+    delta = p ? `<span class="${ch > 0 ? "up" : "down"}">${ch > 0 ? "▲" : "▼"} ${Math.abs(ch).toFixed(0)}%</span> vs prior ${n}d (${fmtK(p)})` : "no prior-period spend";
+  }
+  const cats = CAT_ORDER.filter(c => s.categories.includes(c)).concat(s.categories.filter(c => !CAT_ORDER.includes(c)));
+  const catTot = Object.fromEntries(cats.map(c => [c, s.daily.reduce((a, d) => a + (d.cats[c] || 0), 0)]));
+  const tiles = [
+    ["Gross cost", fmt$(t.cost, 0), delta],
+    ["Net (after credits)", fmt$(net, 0), `credits ${fmt$(t.credits, 0)}`],
+    ["Avg / day", fmt$(t.cost / n, 0), `${n} days`],
+    ["Recent run-rate", fmt$(rate, 0) + "<span class='sub'>/day</span>", `≈ ${fmtK(rate * 30)}/mo · last 7 complete days`],
+    ...cats.map(c => [`<i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${catColor(c)};margin-right:5px"></i>${c}`,
+      fmt$(catTot[c], 0), `${(catTot[c] / t.cost * 100 || 0).toFixed(0)}% of gross`]),
+  ];
+  $("#kpis").innerHTML = tiles.map(([l, v, nt]) => `<div class="card kpi"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${nt}</div></div>`).join("");
+}
+
+function legend(el, cats) { el.innerHTML = cats.map(c => `<span><i style="background:${catColor(c)}"></i>${c}</span>`).join(""); }
+
+const baseOpts = () => ({
+  responsive: true, maintainAspectRatio: false, animation: {duration: 250},
+  plugins: {legend: {display: false}, tooltip: {backgroundColor: css("--surface"), titleColor: css("--ink"), bodyColor: css("--ink-2"),
+    borderColor: css("--axis"), borderWidth: 1, padding: 9, boxPadding: 4, usePointStyle: true}},
+  scales: {
+    x: {stacked: true, grid: {display: false}, border: {color: css("--axis")}, ticks: {color: css("--muted"), maxRotation: 0, autoSkipPadding: 14}},
+    y: {stacked: true, grid: {color: css("--grid")}, border: {display: false}, ticks: {color: css("--muted"), callback: v => fmtK(v)}}},
+});
+
+function renderDaily() {
+  const s = state.spend, days = s.daily.map(d => d.date), n = days.length;
+  const partial = i => i >= n - 2 && days[i] >= addDays(state.cfg.today, -2);
+  let datasets, cats;
+  const chip = $("#selchip");
+  if (state.sel) {
+    const w = mergedWorkspaces().find(x => x.googleProject === state.sel);
+    cats = [];
+    datasets = [{label: w.name, data: days.map(d => w.daily[d] || 0), backgroundColor: days.map((_, i) => partial(i) ? css("--s1") + "66" : css("--s1")),
+      borderRadius: 3, borderSkipped: "start", maxBarThickness: 28}];
+    chip.style.display = "inline"; chip.innerHTML = `· <b>${w.name}</b> <button id="clearSel">✕ show all</button>`;
+    $("#clearSel").onclick = () => { state.sel = null; renderDaily(); renderTable(); };
+    $("#dailyLegend").innerHTML = "";
+  } else {
+    cats = CAT_ORDER.filter(c => s.categories.includes(c)).concat(s.categories.filter(c => !CAT_ORDER.includes(c)));
+    datasets = cats.map((c, ci) => ({label: c, data: s.daily.map(d => d.cats[c] || 0),
+      backgroundColor: days.map((_, i) => partial(i) ? catColor(c) + "66" : catColor(c)),
+      borderColor: css("--surface"), borderWidth: {top: ci < cats.length - 1 ? 1 : 0}, borderSkipped: "start",
+      borderRadius: ci === cats.length - 1 ? {topLeft: 3, topRight: 3} : 0, maxBarThickness: 28}));
+    chip.style.display = "none";
+    legend($("#dailyLegend"), cats);
+  }
+  const opts = baseOpts();
+  opts.scales.x.ticks.callback = (v) => shortDate(days[v]);
+  opts.plugins.tooltip.mode = "index"; opts.plugins.tooltip.intersect = false;
+  opts.plugins.tooltip.callbacks = {
+    title: it => shortDate(days[it[0].dataIndex]) + (partial(it[0].dataIndex) ? "  (incomplete)" : ""),
+    label: it => ` ${it.dataset.label}: ${fmt$(it.parsed.y)}`,
+    footer: it => it.length > 1 ? `Total: ${fmt$(it.reduce((a, x) => a + x.parsed.y, 0))}` + (s.daily[it[0].dataIndex].credits ? `\nCredits: ${fmt$(s.daily[it[0].dataIndex].credits)}` : "") : ""};
+  opts.plugins.tooltip.footerColor = css("--ink");
+  opts.interaction = {mode: "index", intersect: false};
+  if (dailyChart) dailyChart.destroy();
+  dailyChart = new Chart($("#daily"), {type: "bar", data: {labels: days, datasets}, options: opts});
+}
+
+function renderTop() {
+  const s = state.spend, cats = CAT_ORDER.filter(c => s.categories.includes(c)).concat(s.categories.filter(c => !CAT_ORDER.includes(c)));
+  const top = [...s.workspaces].sort((a, b) => b.cost - a.cost).slice(0, 10);
+  const nm = top.map(w => w.name.length > 26 ? w.name.slice(0, 25) + "…" : w.name);
+  const opts = baseOpts();
+  opts.indexAxis = "y";
+  [opts.scales.x, opts.scales.y] = [opts.scales.y, opts.scales.x];
+  opts.scales.x.grid = {color: css("--grid")}; opts.scales.y.grid = {display: false};
+  opts.scales.y.ticks = {color: css("--ink-2"), autoSkip: false, font: {size: 11}};
+  opts.plugins.tooltip.mode = "index"; opts.plugins.tooltip.intersect = false;
+  opts.interaction = {mode: "index", axis: "y", intersect: false};
+  opts.plugins.tooltip.callbacks = {title: it => top[it[0].dataIndex].name, label: it => ` ${it.dataset.label}: ${fmt$(it.parsed.x)}`,
+    footer: it => `Total: ${fmt$(top[it[0].dataIndex].cost)} (${(top[it[0].dataIndex].cost / s.total.cost * 100).toFixed(1)}%)`};
+  opts.plugins.tooltip.footerColor = css("--ink");
+  opts.onClick = (e, els) => { if (els.length) { state.sel = top[els[0].index].googleProject; renderDaily(); renderTable(); } };
+  opts.onHover = (e, els) => { e.native.target.style.cursor = els.length ? "pointer" : "default"; };
+  const datasets = cats.map((c, ci) => ({label: c, data: top.map(w => w.cats[c] || 0), backgroundColor: catColor(c),
+    borderColor: css("--surface"), borderWidth: {right: ci < cats.length - 1 ? 1 : 0}, borderSkipped: "start",
+    borderRadius: ci === cats.length - 1 ? {topRight: 3, bottomRight: 3} : 0, barThickness: 16}));
+  legend($("#topLegend"), cats);
+  if (topChart) topChart.destroy();
+  topChart = new Chart($("#top"), {type: "bar", data: {labels: nm, datasets}, options: opts});
+}
+
+function spark(w, days) {
+  const vals = days.map(d => w.daily[d] || 0), mx = Math.max(...vals);
+  if (!mx) return `<span class="muted">—</span>`;
+  const W = 90, H = 20, step = W / Math.max(1, vals.length - 1);
+  const pts = vals.map((v, i) => `${(i * step).toFixed(1)},${(H - 2 - v / mx * (H - 4)).toFixed(1)}`).join(" ");
+  return `<svg width="${W}" height="${H}" style="vertical-align:middle"><polyline points="${pts}" fill="none" stroke="${css("--s1")}" stroke-width="1.5" stroke-linejoin="round"/></svg>`;
+}
+
+const COLS = [
+  {k: "name", l: "Workspace"},
+  {k: "cost", l: "Gross", num: 1}, {k: "share", l: "% of total", num: 1}, {k: "split", l: "Category split", nosort: 1},
+  {k: "Compute", l: "Compute", num: 1}, {k: "Storage", l: "Storage", num: 1}, {k: "Other", l: "Other", num: 1},
+  {k: "trend", l: "Daily trend", nosort: 1}, {k: "createdBy", l: "Created by"}, {k: "lastModified", l: "Last modified"}];
+
+function tableRows() {
+  const q = $("#q").value.toLowerCase(), hide = $("#hideZero").checked, tot = state.spend.total.cost;
+  let rows = mergedWorkspaces().map(w => ({...w, share: tot ? w.cost / tot * 100 : 0, Compute: w.cats.Compute || 0, Storage: w.cats.Storage || 0, Other: w.cats.Other || 0}));
+  if (hide) rows = rows.filter(w => w.cost >= 0.005);
+  if (q) rows = rows.filter(w => (w.name + " " + (w.createdBy || "") + " " + w.googleProject).toLowerCase().includes(q));
+  const {k, dir} = state.sort;
+  rows.sort((a, b) => { const x = a[k] ?? "", y = b[k] ?? ""; return (typeof x === "number" ? x - y : String(x).localeCompare(String(y))) * dir; });
+  return rows;
+}
+
+function renderTable() {
+  const days = state.spend.daily.map(d => d.date), rows = tableRows(), bp = state.cfg.billingProject;
+  $("#wsTable thead").innerHTML = "<tr>" + COLS.map(c => `<th data-k="${c.k}" class="${c.num ? "num" : ""}">${c.l}${state.sort.k === c.k ? ` <span class="arr">${state.sort.dir < 0 ? "↓" : "↑"}</span>` : ""}</th>`).join("") + "</tr>";
+  $("#wsTable tbody").innerHTML = rows.map(w => {
+    const split = w.cost > 0 ? `<div class="bar">${CAT_ORDER.map(c => w[c] > 0 ? `<span style="width:${w[c] / w.cost * 100}%;background:${catColor(c)}" data-tip="${c}: ${fmt$(w[c])}"></span>` : "").join("")}</div>` : "";
+    const name = w.live ? `<a href="${state.cfg.terraUi}/#workspaces/${encodeURIComponent(bp)}/${encodeURIComponent(w.name)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${w.name}</a>`
+                        : `${w.name} <span class="muted">(deleted?)</span>`;
+    return `<tr data-p="${w.googleProject}" class="${state.sel === w.googleProject ? "sel" : ""}">
+      <td>${name}</td><td class="num"><b>${fmt$(w.cost)}</b></td><td class="num">${w.share.toFixed(1)}%</td><td>${split}</td>
+      <td class="num">${fmt$(w.Compute)}</td><td class="num">${fmt$(w.Storage)}</td><td class="num">${fmt$(w.Other)}</td>
+      <td>${spark(w, days)}</td><td class="muted" title="${w.createdBy || ""}">${who(w.createdBy)}</td>
+      <td class="muted" title="${w.lastModified || ""}">${ago(w.lastModified)}</td></tr>`;
+  }).join("") || `<tr><td colspan="${COLS.length}" class="muted">No workspaces match.</td></tr>`;
+  $("#wsTable thead").querySelectorAll("th").forEach(th => th.onclick = () => {
+    const c = COLS.find(c => c.k === th.dataset.k); if (c.nosort) return;
+    state.sort = {k: c.k, dir: state.sort.k === c.k ? -state.sort.dir : (c.num ? -1 : 1)}; renderTable();
+  });
+  $("#wsTable tbody").querySelectorAll("tr[data-p]").forEach(tr => tr.onclick = () => {
+    state.sel = state.sel === tr.dataset.p ? null : tr.dataset.p; renderDaily(); renderTable();
+    if (state.sel) $("#daily").scrollIntoView({behavior: "smooth", block: "center"});
+  });
+}
+
+const DISK_RATE = {"pd-standard": 0.04, "pd-balanced": 0.10, "pd-ssd": 0.17};
+function renderRes() {
+  const r = state.res;
+  const statusCls = s => ({Running: "running", Ready: "warn", Stopped: "", Starting: "running", Creating: "running", Error: "bad", Stopping: "warn"}[s] ?? "");
+  const rows = [
+    ...r.runtimes.map(x => ({kind: "Runtime", ...x, detail: [x.cloudService, x.machineType, x.gpu].filter(Boolean).join(" · "), est: null})),
+    ...r.apps.map(x => ({kind: "App", ...x, detail: x.appType, est: null})),
+    ...r.disks.map(x => ({kind: "Disk", ...x, detail: `${x.sizeGb} GB ${x.diskType || ""}`, est: (x.sizeGb || 0) * (DISK_RATE[x.diskType] ?? 0.04)})),
+  ].sort((a, b) => (b.status === "Running") - (a.status === "Running") || String(a.workspace).localeCompare(b.workspace));
+  $("#resTable thead").innerHTML = `<tr><th>Type</th><th>Status</th><th>Workspace</th><th>Details</th><th class="num">Est. storage $/mo</th><th>Creator</th><th>Created</th><th>Last accessed</th></tr>`;
+  $("#resTable tbody").innerHTML = rows.map(x => `<tr style="cursor:default"><td>${x.kind}</td><td><span class="pill ${statusCls(x.status)}">${x.status}</span></td>
+    <td>${x.workspace}</td><td class="muted">${x.detail || "—"}</td><td class="num">${x.est != null ? fmt$(x.est) : "—"}</td>
+    <td class="muted" title="${x.creator || ""}">${who(x.creator)}</td><td class="muted">${ago(x.created)}</td>
+    <td class="muted" title="${x.accessed || ""}">${ago(x.accessed)}</td></tr>`).join("")
+    || `<tr><td colspan="8" class="muted">No cloud environments or disks visible.</td></tr>`;
+  const running = r.runtimes.filter(x => x.status === "Running").length;
+  const diskMo = r.disks.reduce((a, x) => a + (x.sizeGb || 0) * (DISK_RATE[x.diskType] ?? 0.04), 0);
+  $("#resTable").closest(".card").querySelector("h2").innerHTML =
+    `Cloud environments &amp; persistent disks <span class="sub" style="font-weight:400">· ${running} running · ${r.runtimes.length} runtimes · ${r.disks.length} disks (~${fmt$(diskMo, 0)}/mo)</span>`;
+}
+
+function renderFoot() {
+  $("#foot").textContent = `Spend data fetched ${new Date(state.spend.fetchedAt).toLocaleString()} (cached 15 min server-side). Costs are as reported by Terra (billing-export cost before credits); credits shown separately.`;
+}
+
+function exportCsv() {
+  const rows = tableRows(), cols = ["name", "googleProject", "cost", "credits", "Compute", "Storage", "Other", "createdBy", "lastModified"];
+  const esc = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+  const csv = [cols.join(","), ...rows.map(r => cols.map(c => typeof r[c] === "number" ? r[c].toFixed(2) : esc(r[c])).join(","))].join("\n");
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([csv], {type: "text/csv"}));
+  a.download = `terra-spend_${state.cfg.billingProject}_${state.spend.start}_${state.spend.end}.csv`; a.click();
+}
+
+// hover tooltips for split bars
+document.addEventListener("mousemove", e => {
+  const t = e.target.closest("[data-tip]"), tip = $("#tip");
+  if (!t) { tip.style.display = "none"; return; }
+  tip.textContent = t.dataset.tip; tip.style.display = "block";
+  tip.style.left = (e.clientX + 12) + "px"; tip.style.top = (e.clientY + 12) + "px";
+});
+
+function setPreset(p) {
+  state.preset = p;
+  document.querySelectorAll("#presets button").forEach(b => b.classList.toggle("on", b.dataset.p === p));
+  const [s, e] = rangeFor(p); $("#start").value = s; $("#end").value = e;
+  load(false);
+}
+
+(async function init() {
+  try { state.cfg = await api("/api/config"); } catch (e) { return showErr("Server unreachable: " + e.message); }
+  const sel = $("#bp"), fromUrl = new URLSearchParams(location.search).get("project");
+  if (!state.cfg.billingProjects.length) return showErr("Your account has no Terra billing projects.");
+  sel.innerHTML = state.cfg.billingProjects.map(p => `<option value="${p.name}">${p.name}${p.roles.includes("Owner") ? "" : " (not owner)"}</option>`).join("");
+  if (fromUrl && state.cfg.billingProjects.some(p => p.name === fromUrl)) state.cfg.billingProject = fromUrl;
+  sel.value = state.cfg.billingProject;
+  sel.onchange = () => {
+    state.cfg.billingProject = sel.value; state.sel = null; state.res = null;
+    history.replaceState(null, "", "?project=" + encodeURIComponent(sel.value)); load(false);
+  };
+  $("#end").max = state.cfg.today;
+  document.querySelectorAll("#presets button").forEach(b => b.onclick = () => setPreset(b.dataset.p));
+  ["#start", "#end"].forEach(s => $(s).onchange = () => { document.querySelectorAll("#presets button").forEach(b => b.classList.remove("on")); load(false); });
+  $("#refresh").onclick = () => load(true);
+  $("#q").oninput = renderTable; $("#hideZero").onchange = renderTable; $("#csv").onclick = exportCsv;
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => state.spend && renderAll());
+  setPreset("30");
+})();
+</script>
+</body>
+</html>

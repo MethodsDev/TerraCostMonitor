@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""Terra cost monitor - local dashboard server (stdlib only).
+
+Proxies Terra's Rawls spend-report API and Leonardo (runtimes/disks) using your
+gcloud credentials, normalizes the responses, and serves the dashboard UI.
+
+    python3 server.py [--billing-project NAME] [--port 8765]
+
+Then open http://127.0.0.1:8765 . The billing project can also be switched in the UI.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+RAWLS = os.environ.get("RAWLS_URL", "https://rawls.dsde-prod.broadinstitute.org").rstrip("/")
+LEO = os.environ.get("LEONARDO_URL", "https://leonardo.dsde-prod.broadinstitute.org").rstrip("/")
+TERRA_UI = os.environ.get("TERRA_UI_URL", "https://app.terra.bio").rstrip("/")
+MAX_DAYS = 90          # Rawls rejects spend-report ranges longer than 90 days
+CACHE_TTL = 15 * 60    # seconds
+STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+ARGS = None
+_token = {"value": None, "ts": 0.0}
+_token_lock = threading.Lock()
+_cache = {}
+_cache_lock = threading.Lock()
+
+
+# ---------------------------------------------------------------- auth / http
+def get_token(force=False):
+    with _token_lock:
+        if force or not _token["value"] or time.time() - _token["ts"] > 45 * 60:
+            out = subprocess.run(["gcloud", "auth", "print-access-token"],
+                                 capture_output=True, text=True, check=True)
+            _token["value"] = out.stdout.strip()
+            _token["ts"] = time.time()
+        return _token["value"]
+
+
+def api_get(url):
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, headers={
+            "Authorization": "Bearer " + get_token(force=attempt == 1),
+            "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                continue
+            body = e.read().decode(errors="replace")[:500]
+            raise RuntimeError(f"HTTP {e.code} from {url.split('?')[0]}: {body}")
+
+
+def cached(key, fn, refresh=False):
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and not refresh and time.time() - hit[0] < CACHE_TTL:
+            return hit[1]
+    val = fn()
+    with _cache_lock:
+        _cache[key] = (time.time(), val)
+    return val
+
+
+# ---------------------------------------------------------------- spend
+def _chunks(start, end):
+    cur = start
+    while cur <= end:
+        stop = min(cur + dt.timedelta(days=MAX_DAYS - 1), end)
+        yield cur, stop
+        cur = stop + dt.timedelta(days=1)
+
+
+def _fetch_chunk(bp, s, e):
+    q = urllib.parse.urlencode([("startDate", s.isoformat()), ("endDate", e.isoformat()),
+                                ("aggregationKey", "Daily~Category"),
+                                ("aggregationKey", "Workspace~Category"),
+                                ("aggregationKey", "Workspace~Daily")])
+    return api_get(f"{RAWLS}/api/billing/v2/{urllib.parse.quote(bp)}/spendReport?{q}")
+
+
+def fetch_spend(bp, start, end):
+    """Return normalized spend: totals, per-day by category, per-workspace."""
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        parts = list(ex.map(lambda c: _fetch_chunk(bp, *c), list(_chunks(start, end))))
+
+    f = float
+    total = {"cost": 0.0, "credits": 0.0}
+    daily = {}       # date -> {"cats": {cat: cost}, "cost": x, "credits": y}
+    ws = {}          # googleProjectId -> {...}
+    categories = set()
+
+    for p in parts:
+        total["cost"] += f(p["spendSummary"]["cost"])
+        total["credits"] += f(p["spendSummary"]["credits"])
+        for agg in p["spendDetails"]:
+            key = agg["aggregationKey"]
+            for row in agg["spendData"]:
+                if key == "Daily":
+                    # NB: use startTime as the day; endTime is meaningless here.
+                    d = row["startTime"][:10]
+                    rec = daily.setdefault(d, {"cats": {}, "cost": 0.0, "credits": 0.0})
+                    rec["cost"] += f(row["cost"])
+                    rec["credits"] += f(row["credits"])
+                    for c in row.get("subAggregation", {}).get("spendData", []):
+                        categories.add(c["category"])
+                        rec["cats"][c["category"]] = rec["cats"].get(c["category"], 0.0) + f(c["cost"])
+                elif key == "Workspace":
+                    pid = row.get("googleProjectId") or row["workspace"]["name"]
+                    w = ws.setdefault(pid, {"googleProject": pid,
+                                            "name": row.get("workspace", {}).get("name", pid),
+                                            "cost": 0.0, "credits": 0.0,
+                                            "cats": {}, "daily": {}})
+                    sub = row.get("subAggregation", {})
+                    if sub.get("aggregationKey") == "Category":
+                        # only count totals once (from the ~Category aggregation)
+                        w["cost"] += f(row["cost"])
+                        w["credits"] += f(row["credits"])
+                        for c in sub["spendData"]:
+                            categories.add(c["category"])
+                            w["cats"][c["category"]] = w["cats"].get(c["category"], 0.0) + f(c["cost"])
+                    elif sub.get("aggregationKey") == "Daily":
+                        for d in sub["spendData"]:
+                            day = d["startTime"][:10]
+                            w["daily"][day] = w["daily"].get(day, 0.0) + f(d["cost"])
+
+    # zero-fill and sort days
+    days = []
+    cur = start
+    while cur <= end:
+        k = cur.isoformat()
+        rec = daily.get(k, {"cats": {}, "cost": 0.0, "credits": 0.0})
+        days.append({"date": k, **rec})
+        cur += dt.timedelta(days=1)
+
+    return {"billingProject": bp, "start": start.isoformat(), "end": end.isoformat(),
+            "total": total, "categories": sorted(categories), "daily": days,
+            "workspaces": sorted(ws.values(), key=lambda w: -w["cost"]),
+            "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+def fetch_billing_projects():
+    rows = api_get(f"{RAWLS}/api/billing/v2")
+    return sorted(({"name": r["projectName"], "roles": r.get("roles", []),
+                    "cloudPlatform": r.get("cloudPlatform"), "status": r.get("status")}
+                   for r in rows), key=lambda r: r["name"].lower())
+
+
+# ---------------------------------------------------------------- workspaces / leo
+def fetch_workspaces(bp):
+    fields = ",".join(["workspace.name", "workspace.namespace", "workspace.googleProject",
+                       "workspace.createdBy", "workspace.createdDate",
+                       "workspace.lastModified", "workspace.bucketName", "accessLevel"])
+    rows = api_get(f"{RAWLS}/api/workspaces?fields={fields}")
+    return [dict(r["workspace"], accessLevel=r.get("accessLevel"))
+            for r in rows if r["workspace"].get("namespace") == bp]
+
+
+def fetch_resources(bp):
+    projects = {w["googleProject"]: w["name"] for w in
+                cached(("ws", bp), lambda: fetch_workspaces(bp))}
+    runtimes = api_get(f"{LEO}/api/google/v1/runtimes")
+    disks = api_get(f"{LEO}/api/google/v1/disks")
+    apps = api_get(f"{LEO}/api/google/v1/apps")
+
+    def proj(x):
+        return x.get("googleProject") or x.get("cloudContext", {}).get("cloudResource")
+
+    out_rt = []
+    for r in runtimes:
+        p = proj(r)
+        if p not in projects:
+            continue
+        cfg = r.get("runtimeConfig", {}) or {}
+        a = r.get("auditInfo", {}) or {}
+        out_rt.append({"name": r.get("runtimeName"), "status": r.get("status"),
+                       "googleProject": p, "workspace": projects[p],
+                       "machineType": cfg.get("machineType") or cfg.get("masterMachineType"),
+                       "cloudService": cfg.get("cloudService"),
+                       "gpu": (cfg.get("gpuConfig") or {}).get("gpuType"),
+                       "creator": a.get("creator"), "created": a.get("createdDate"),
+                       "accessed": a.get("dateAccessed")})
+    out_disk = []
+    for d in disks:
+        p = proj(d)
+        if p not in projects:
+            continue
+        a = d.get("auditInfo", {}) or {}
+        out_disk.append({"name": d.get("name"), "status": d.get("status"),
+                         "googleProject": p, "workspace": projects[p],
+                         "sizeGb": d.get("size"), "diskType": d.get("diskType"),
+                         "creator": a.get("creator"), "created": a.get("createdDate"),
+                         "accessed": a.get("dateAccessed")})
+    out_apps = []
+    for x in apps:
+        p = proj(x)
+        if p not in projects:
+            continue
+        a = x.get("auditInfo", {}) or {}
+        out_apps.append({"name": x.get("appName"), "status": x.get("status"),
+                         "appType": x.get("appType"), "googleProject": p,
+                         "workspace": projects[p], "creator": a.get("creator"),
+                         "created": a.get("createdDate"), "accessed": a.get("dateAccessed")})
+    return {"runtimes": out_rt, "disks": out_disk, "apps": out_apps,
+            "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+# ---------------------------------------------------------------- http handler
+class Handler(SimpleHTTPRequestHandler):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, directory=STATIC_DIR, **kw)
+
+    def log_message(self, fmt, *args):
+        if self.path.startswith("/api/"):
+            super().log_message(fmt, *args)
+
+    def _json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if not u.path.startswith("/api/"):
+            return super().do_GET()
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+        refresh = q.get("refresh") == "1"
+        try:
+            projects = cached(("bps",), fetch_billing_projects)
+            names = [p["name"] for p in projects]
+            if u.path == "/api/config":
+                default = ARGS.billing_project if ARGS.billing_project in names else \
+                    next((p["name"] for p in projects if "Owner" in p["roles"]), names[0] if names else None)
+                return self._json(200, {"billingProject": default, "billingProjects": projects,
+                                        "terraUi": TERRA_UI,
+                                        "today": dt.date.today().isoformat()})
+            bp = q.get("project") or ARGS.billing_project
+            if bp not in names:
+                return self._json(400, {"error": f"unknown or inaccessible billing project: {bp!r}"})
+            if u.path == "/api/spend":
+                start = dt.date.fromisoformat(q["start"])
+                end = dt.date.fromisoformat(q["end"])
+                if end < start:
+                    return self._json(400, {"error": "end before start"})
+                if (end - start).days > 3 * 366:
+                    return self._json(400, {"error": "range too long (max ~3 years)"})
+                return self._json(200, cached(("spend", bp, start, end),
+                                              lambda: fetch_spend(bp, start, end), refresh))
+            if u.path == "/api/workspaces":
+                return self._json(200, cached(("ws", bp), lambda: fetch_workspaces(bp), refresh))
+            if u.path == "/api/resources":
+                return self._json(200, cached(("res", bp), lambda: fetch_resources(bp), refresh))
+            return self._json(404, {"error": "unknown endpoint"})
+        except Exception as e:  # surface upstream errors to the UI
+            return self._json(502, {"error": str(e)})
+
+
+def main():
+    global ARGS
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--billing-project", default=os.environ.get("TERRA_BILLING_PROJECT"),
+                    help="billing project selected on load (default: $TERRA_BILLING_PROJECT, "
+                         "else the first one you own)")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="bind address (default localhost only - the server uses YOUR credentials)")
+    ARGS = ap.parse_args()
+    get_token()  # fail fast if gcloud isn't authenticated
+    srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
+    print(f"Terra cost monitor -> http://{ARGS.host}:{ARGS.port}  (Ctrl-C to stop)")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
