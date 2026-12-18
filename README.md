@@ -20,7 +20,7 @@ It shows daily cost trends, per-workspace and per-category breakdowns, and cloud
 | **Running jobs & VMs** | Live view, per workspace, of active workflow submissions (with queued/running/failed workflow counts, submitter, method config and a link to the job history) and the Compute Engine VMs currently running in each workspace's Google project: vCPUs, memory, GPUs, spot/on-demand and the WDL task each Batch worker VM is running. Includes a **rough** $/hr burn estimate from approximate list prices, and flags workflow VMs whose submission is no longer active. Refreshes on demand or every 60 s. |
 | **Cloud environments & disks** | Jupyter/RStudio runtimes, apps and persistent disks in the project's workspaces, with status, machine type, age, last access and estimated monthly disk storage cost. |
 
-Date presets: 7d, 30d, month-to-date, last month, 90d, 6 months and 1 year, or any custom range.
+Date presets: 7d, 30d, this month (1st of the month through yesterday), last month, 90d, 6 months and 1 year, or any custom range.
 
 ---
 
