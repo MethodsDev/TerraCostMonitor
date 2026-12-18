@@ -17,6 +17,7 @@ It shows daily cost trends, per-workspace and per-category breakdowns, and cloud
 | **Daily spend** | Stacked daily bars by category. The most recent ~2 days are drawn faded because the billing export lags and those days are incomplete. Click a workspace to show only that workspace's daily spend. |
 | **Top workspaces** | The 10 most expensive workspaces in the period, split by category. Click a bar to drill in. |
 | **Workspace table** | Sortable and searchable, with cost per category, share of total, a daily-trend sparkline, creator, last-modified date and a link to the workspace in Terra. Can include $0 (idle) workspaces. Exportable to CSV. |
+| **Running jobs & VMs** | Live view, per workspace, of active workflow submissions (with queued/running/failed workflow counts, submitter, method config and a link to the job history) and the Compute Engine VMs currently running in each workspace's Google project: vCPUs, memory, GPUs, spot/on-demand and the WDL task each Batch worker VM is running. Includes a **rough** $/hr burn estimate from approximate list prices, and flags workflow VMs whose submission is no longer active. Refreshes on demand or every 60 s. |
 | **Cloud environments & disks** | Jupyter/RStudio runtimes, apps and persistent disks in the project's workspaces, with status, machine type, age, last access and estimated monthly disk storage cost. |
 
 Date presets: 7d, 30d, month-to-date, last month, 90d, 6 months and 1 year, or any custom range.
@@ -31,7 +32,7 @@ Date presets: 7d, 30d, month-to-date, last month, 90d, 6 months and 1 year, or a
    gcloud auth login
    ```
    The server runs `gcloud auth print-access-token` to call Terra's APIs as you.
-3. **Terra access.** To see spend data, you must be an **Owner** of the Terra billing project. Terra only returns spend reports to billing-project owners. Users can still see the workspace and runtime panels for projects they belong to.
+3. **Terra access.** To see spend data, you must be an **Owner** of the Terra billing project. Terra only returns spend reports to billing-project owners. Users can still see the workspace and runtime panels for projects they belong to. The running-jobs panel lists submissions in workspaces you can read, and VMs in workspace projects where your account can list Compute Engine instances (billing-project owners can).
 4. A web browser with internet access. The page loads [Chart.js](https://www.chartjs.org/) from cdnjs.
 
 ## Install & run

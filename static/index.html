@@ -81,6 +81,14 @@ td a { color: var(--accent); text-decoration: none; } td a:hover { text-decorati
 .tip { position: fixed; pointer-events: none; z-index: 10; background: var(--surface); color: var(--ink); border: 1px solid var(--border);
   border-radius: 8px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.12); display: none; }
 footer { color: var(--muted); font-size: 12px; margin-top: 20px; }
+tr.detail { cursor: default; background: var(--surface-2); } tr.detail:hover { background: var(--surface-2); }
+tr.detail > td { white-space: normal; padding: 4px 8px 12px 28px; }
+.subtable th { position: static; background: none; cursor: default; }
+.subtable td, .subtable th { padding: 4px 8px; }
+.subtable tr { cursor: default; } .subtable tr:hover { background: none; }
+.subtable h3 { font-size: 12px; margin: 10px 0 2px; color: var(--ink-2); font-weight: 600; }
+.caret { display: inline-block; width: 12px; color: var(--muted); }
+.wfs span { margin-right: 8px; }
 .sel-chip { display: none; font-size: 12px; margin-left: 8px; }
 .sel-chip button { border: 0; background: var(--surface-2); color: var(--ink-2); border-radius: 6px; padding: 1px 6px; cursor: pointer; font: inherit; }
 </style>
@@ -124,6 +132,21 @@ footer { color: var(--muted); font-size: 12px; margin-top: 20px; }
 
   <div class="card" style="margin-bottom:16px">
     <div class="tablehead">
+      <div><h2 id="actTitle">Running jobs &amp; VMs by workspace</h2>
+        <div class="hint" style="margin:0">Active workflow submissions (Rawls) and Compute Engine VMs in each workspace's Google project. Click a row for details.
+          $/hr is a <b>rough estimate</b> from approximate us-central1 list prices, not billed cost.</div></div>
+      <div class="controls">
+        <label class="sub"><input type="checkbox" id="actAll"> show stopped VMs</label>
+        <label class="sub"><input type="checkbox" id="actAuto"> auto-refresh 60s</label>
+        <button class="btn" id="actRefresh" title="Re-scan running jobs and VMs">↻ Refresh</button>
+      </div>
+    </div>
+    <div class="tablewrap"><table id="actTable"><thead></thead><tbody></tbody></table></div>
+    <div class="hint" id="actFoot" style="margin:8px 0 0"></div>
+  </div>
+
+  <div class="card" style="margin-bottom:16px">
+    <div class="tablehead">
       <div><h2>Workspaces</h2><div class="hint" style="margin:0">Click a row to show its daily spend above. Uncheck “hide $0” to see idle workspaces.</div></div>
       <div class="controls">
         <label class="sub"><input type="checkbox" id="hideZero" checked> hide $0</label>
@@ -159,7 +182,7 @@ const who = e => (e || "—").split("@")[0];
 const P = () => "project=" + encodeURIComponent(state.cfg.billingProject);
 const ago = s => { if (!s) return "—"; const d = (Date.now() - new Date(s)) / 864e5; return d < 1 ? "today" : d < 60 ? Math.floor(d) + "d ago" : d < 730 ? Math.floor(d/30) + "mo ago" : (d/365).toFixed(1) + "y ago"; };
 
-const state = { cfg: null, spend: null, prev: null, wsMeta: [], res: null, sel: null, sort: {k: "cost", dir: -1}, preset: "30" };
+const state = { act: null, actOpen: new Set(), cfg: null, spend: null, prev: null, wsMeta: [], res: null, sel: null, sort: {k: "cost", dir: -1}, preset: "30" };
 let dailyChart, topChart;
 
 async function api(path) {
@@ -194,6 +217,7 @@ async function load(refresh) {
   } catch (e) { showErr(e.message); }
   document.body.classList.remove("loading");
   $("#resTable tbody").innerHTML = `<tr><td class="muted">Loading…</td></tr>`;
+  loadActivity(refresh);
   api(`/api/resources?${P()}${r}`).then(res => { state.res = res; renderRes(); })
     .catch(e => { $("#resTable tbody").innerHTML = `<tr><td class="muted">Could not load: ${e.message}</td></tr>`; });
 }
@@ -373,6 +397,118 @@ function renderRes() {
     `Cloud environments &amp; persistent disks <span class="sub" style="font-weight:400">· ${running} running · ${r.runtimes.length} runtimes · ${r.disks.length} disks (~${fmt$(diskMo, 0)}/mo)</span>`;
 }
 
+// ---- running jobs & VMs
+// Approximate us-central1 on-demand list prices ($/hr). Rough guide only: region, custom-machine
+// premiums, sustained/committed-use discounts and disks are ignored.
+const VCPU_HR = {n1: 0.031611, n2: 0.031611, n2d: 0.027502, e2: 0.021811, c2: 0.03398, c2d: 0.029563};
+const MEM_GB_HR = {n1: 0.004237, n2: 0.004237, n2d: 0.003686, e2: 0.002923, c2: 0.00455, c2d: 0.003959};
+const SPOT_FACTOR = 0.22;   // preemptible/spot is very roughly ~20-30% of on-demand
+const GPU_HR = {"nvidia-tesla-t4": 0.35, "nvidia-tesla-p4": 0.60, "nvidia-tesla-p100": 1.46, "nvidia-tesla-v100": 2.48,
+                "nvidia-tesla-k80": 0.45, "nvidia-l4": 0.56, "nvidia-tesla-a100": 2.93};
+const LIVE_VM = new Set(["RUNNING", "PROVISIONING", "STAGING", "STOPPING", "SUSPENDING", "REPAIRING"]);
+const ACT_SUB = new Set(["Accepted", "Evaluating", "Submitting", "Submitted", "Aborting"]);
+function vmHourly(v) {
+  if (v.vcpus == null) return null;
+  const fam = v.machineType.startsWith("custom") ? "n1" : v.machineType.split("-")[0];
+  if (!(fam in VCPU_HR)) return null;
+  let h = v.vcpus * VCPU_HR[fam] + v.memGb * MEM_GB_HR[fam];
+  for (const g of v.gpus) h += (GPU_HR[g.type] ?? 0) * g.count;
+  return v.preemptible ? h * SPOT_FACTOR : h;
+}
+const dur = s => { if (!s) return "—"; const m = (Date.now() - new Date(s)) / 6e4;
+  return m < 60 ? Math.round(m) + "m" : m < 2880 ? (m / 60).toFixed(1) + "h" : (m / 1440).toFixed(1) + "d"; };
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const WF_ORDER = ["Queued", "Launching", "Submitted", "Running", "Aborting", "Succeeded", "Failed", "Aborted"];
+const wfText = st => Object.entries(st).sort((a, b) => WF_ORDER.indexOf(a[0]) - WF_ORDER.indexOf(b[0]))
+  .map(([k, n]) => `<span class="${k === "Failed" ? "up" : ""}">${n} ${k.toLowerCase()}</span>`).join("") || "—";
+
+let actTimer = null, actSeq = 0;
+async function loadActivity(refresh) {
+  const seq = ++actSeq, bp = state.cfg.billingProject;
+  if (!state.act || state.act.bp !== bp) $("#actTable tbody").innerHTML = `<tr><td class="muted">Scanning workspaces for running jobs and VMs…</td></tr>`;
+  $("#actRefresh").disabled = true;
+  try {
+    const a = await api(`/api/activity?${P()}${refresh ? "&refresh=1" : ""}`);
+    if (seq !== actSeq) return;
+    state.act = {...a, bp}; renderActivity();
+  } catch (e) {
+    if (seq === actSeq) $("#actTable tbody").innerHTML = `<tr><td class="muted">Could not load: ${esc(e.message)}</td></tr>`;
+  }
+  if (seq === actSeq) $("#actRefresh").disabled = false;
+}
+
+function renderActivity() {
+  const a = state.act, bp = state.cfg.billingProject, showAll = $("#actAll").checked;
+  const live = v => LIVE_VM.has(v.status);
+  const activeSubIds = new Set(a.submissions.map(s => s.submissionId)), unknown = new Set(a.submissionsUnknown || []);
+  const isOrphan = v => v.kind === "Workflow task" && v.submissionId && !unknown.has(v.workspace) && !activeSubIds.has(v.submissionId);
+  const byWs = new Map();
+  const W = (name) => { if (!byWs.has(name)) byWs.set(name, {name, subs: [], vms: []}); return byWs.get(name); };
+  a.submissions.forEach(s => W(s.workspace).subs.push(s));
+  a.vms.forEach(v => { if (showAll || live(v)) W(v.workspace).vms.push(v); });
+  const rows = [...byWs.values()].map(w => {
+    const lv = w.vms.filter(live), wf = {};
+    w.subs.forEach(s => Object.entries(s.workflowStatuses).forEach(([k, n]) => wf[k] = (wf[k] || 0) + n));
+    const hr = lv.map(vmHourly);
+    return {...w, wf, running: lv.length, vcpus: lv.reduce((t, v) => t + (v.vcpus || 0), 0), mem: lv.reduce((t, v) => t + (v.memGb || 0), 0),
+      gpus: lv.reduce((t, v) => t + v.gpus.reduce((x, g) => x + g.count, 0), 0),
+      hr: hr.reduce((t, h) => t + (h || 0), 0), hrPartial: hr.some(h => h == null),
+      oldest: w.subs.map(s => s.submitted).filter(Boolean).sort()[0],
+      orphans: lv.filter(isOrphan).length};
+  }).sort((x, y) => y.hr - x.hr || y.subs.length - x.subs.length || x.name.localeCompare(y.name));
+
+  $("#actTable thead").innerHTML = `<tr style="cursor:default"><th>Workspace</th><th class="num">Active submissions</th><th>Workflows</th>
+    <th class="num">Running VMs</th><th class="num">vCPUs</th><th class="num">Memory</th><th class="num">GPUs</th><th class="num">Est. $/hr</th><th>Oldest submission</th></tr>`;
+  const wsLink = n => `<a href="${state.cfg.terraUi}/#workspaces/${encodeURIComponent(bp)}/${encodeURIComponent(n)}" target="_blank" rel="noopener" onclick="event.stopPropagation()">${esc(n)}</a>`;
+  const hrTxt = (h, partial) => h || !partial ? fmt$(h) + (partial ? "+" : "") : "?";
+  $("#actTable tbody").innerHTML = rows.map(w => {
+    const open = state.actOpen.has(w.name);
+    let html = `<tr data-ws="${esc(w.name)}"><td><span class="caret">${open ? "▾" : "▸"}</span>${wsLink(w.name)}${w.orphans ? ` <span class="pill warn" title="Workflow VMs whose submission is no longer active">${w.orphans} orphan VM${w.orphans > 1 ? "s" : ""}</span>` : ""}</td>
+      <td class="num">${w.subs.length || "—"}</td><td class="wfs">${wfText(w.wf)}</td><td class="num">${w.running || "—"}</td>
+      <td class="num">${w.vcpus || "—"}</td><td class="num">${w.mem ? Math.round(w.mem) + " GB" : "—"}</td><td class="num">${w.gpus || "—"}</td>
+      <td class="num"><b>${w.running ? hrTxt(w.hr, w.hrPartial) : "—"}</b></td><td class="muted" title="${esc(w.oldest)}">${w.oldest ? dur(w.oldest) + " ago" : "—"}</td></tr>`;
+    if (open) html += `<tr class="detail"><td colspan="9">${actDetail(w, bp, isOrphan, unknown.has(w.name))}</td></tr>`;
+    return html;
+  }).join("") || `<tr><td colspan="9" class="muted">Nothing running: no active submissions or running VMs in this billing project.</td></tr>`;
+  $("#actTable tbody").querySelectorAll("tr[data-ws]").forEach(tr => tr.onclick = () => {
+    const n = tr.dataset.ws; state.actOpen.has(n) ? state.actOpen.delete(n) : state.actOpen.add(n); renderActivity();
+  });
+
+  const t = rows.reduce((o, w) => ({subs: o.subs + w.subs.length, wfRun: o.wfRun + (w.wf.Running || 0), vms: o.vms + w.running,
+    vcpus: o.vcpus + w.vcpus, mem: o.mem + w.mem, hr: o.hr + w.hr}), {subs: 0, wfRun: 0, vms: 0, vcpus: 0, mem: 0, hr: 0});
+  $("#actTitle").innerHTML = `Running jobs &amp; VMs by workspace <span class="sub" style="font-weight:400">· ${t.subs} active submissions · ${t.wfRun} workflows running · ${t.vms} VMs running (${t.vcpus} vCPUs, ${Math.round(t.mem)} GB) · ≈ ${fmt$(t.hr)}/hr (~${fmtK(t.hr * 24)}/day)</span>`;
+  const notes = [`Scanned ${a.workspacesScanned} workspaces at ${new Date(a.fetchedAt).toLocaleTimeString()} (cached 60 s).`];
+  if (a.submissionsHidden) notes.push(`${a.submissionsHidden} workspace(s) where you have NO ACCESS: their submissions can't be listed, but their VMs are included.`);
+  if (a.errors.length) notes.push(`<span class="up">${a.errors.length} lookup(s) failed</span> <span title="${esc(a.errors.map(e => `${e.workspace} (${e.what}): ${e.error}`).join("\n"))}">(hover for details)</span>.`);
+  $("#actFoot").innerHTML = notes.join(" ");
+}
+
+function actDetail(w, bp, isOrphan, subsUnknown) {
+  const jobLink = id => `${state.cfg.terraUi}/#workspaces/${encodeURIComponent(bp)}/${encodeURIComponent(w.name)}/job_history/${id}`;
+  const vmsBySub = {};
+  w.vms.forEach(v => { if (v.submissionId) vmsBySub[v.submissionId] = (vmsBySub[v.submissionId] || 0) + (LIVE_VM.has(v.status) ? 1 : 0); });
+  let h = subsUnknown ? `<div class="hint" style="margin:6px 0 0">Submissions in this workspace can't be listed with your access, so its VMs aren't matched to submissions.</div>` : "";
+  if (w.subs.length) h += `<h3>Active submissions</h3><table class="subtable"><thead><tr><th>Submitted</th><th>Submitter</th><th>Method config</th><th>Entity</th><th>Status</th><th>Workflows</th><th class="num">VMs</th><th>Comment</th></tr></thead><tbody>` +
+    w.subs.map(s => `<tr><td title="${esc(s.submitted)}"><a href="${jobLink(s.submissionId)}" target="_blank" rel="noopener">${dur(s.submitted)} ago</a></td>
+      <td class="muted" title="${esc(s.submitter)}">${esc(who(s.submitter))}</td><td>${esc(s.method)}</td><td class="muted">${esc(s.entity)}</td>
+      <td><span class="pill ${s.status === "Aborting" ? "warn" : "running"}">${esc(s.status)}</span></td><td class="wfs">${wfText(s.workflowStatuses)}</td>
+      <td class="num">${vmsBySub[s.submissionId] || "—"}</td><td class="muted">${esc(s.comment)}</td></tr>`).join("") + `</tbody></table>`;
+  if (w.vms.length) h += `<h3>VMs</h3><table class="subtable"><thead><tr><th>Kind</th><th>Status</th><th>Task</th><th>Machine</th><th class="num">Est. $/hr</th><th>Running for</th><th>Zone</th><th>VM name</th></tr></thead><tbody>` +
+    [...w.vms].sort((x, y) => LIVE_VM.has(y.status) - LIVE_VM.has(x.status) || String(x.started).localeCompare(String(y.started))).map(v => {
+      const lv = LIVE_VM.has(v.status), hr = lv ? vmHourly(v) : null;
+      const orphan = isOrphan(v);
+      const shape = v.vcpus != null ? ` <span class="muted">(${v.vcpus} vCPU, ${+v.memGb.toFixed(1)} GB)</span>` : "";
+      const gpu = v.gpus.map(g => ` + ${g.count}× ${esc(g.type)}`).join("");
+      return `<tr><td>${esc(v.kind)}${orphan ? ` <span class="pill warn" title="Submission ${esc(v.submissionId)} is not active">orphan?</span>` : ""}</td>
+        <td><span class="pill ${lv ? "running" : ""}">${esc(v.status)}</span></td>
+        <td>${esc([v.subworkflow, v.task].filter(Boolean).join(" › ") || "—")}</td>
+        <td>${esc(v.machineType)}${shape}${gpu}${v.preemptible ? ` <span class="pill">spot</span>` : ""}</td>
+        <td class="num">${hr != null ? fmt$(hr) : "—"}</td><td title="${esc(v.started)}">${lv ? dur(v.started) : "—"}</td>
+        <td class="muted">${esc(v.zone)}</td><td class="muted">${esc(v.name)}</td></tr>`;
+    }).join("") + `</tbody></table>`;
+  return h;
+}
+
 function renderFoot() {
   $("#foot").textContent = `Spend data fetched ${new Date(state.spend.fetchedAt).toLocaleString()} (cached 15 min server-side). Costs are as reported by Terra (billing-export cost before credits); credits shown separately.`;
 }
@@ -408,13 +544,16 @@ function setPreset(p) {
   if (fromUrl && state.cfg.billingProjects.some(p => p.name === fromUrl)) state.cfg.billingProject = fromUrl;
   sel.value = state.cfg.billingProject;
   sel.onchange = () => {
-    state.cfg.billingProject = sel.value; state.sel = null; state.res = null;
+    state.cfg.billingProject = sel.value; state.sel = null; state.res = null; state.actOpen.clear();
     history.replaceState(null, "", "?project=" + encodeURIComponent(sel.value)); load(false);
   };
   $("#end").max = state.cfg.today;
   document.querySelectorAll("#presets button").forEach(b => b.onclick = () => setPreset(b.dataset.p));
   ["#start", "#end"].forEach(s => $(s).onchange = () => { document.querySelectorAll("#presets button").forEach(b => b.classList.remove("on")); load(false); });
   $("#refresh").onclick = () => load(true);
+  $("#actRefresh").onclick = () => loadActivity(true);
+  $("#actAll").onchange = () => state.act && renderActivity();
+  $("#actAuto").onchange = () => { clearInterval(actTimer); if ($("#actAuto").checked) actTimer = setInterval(() => loadActivity(false), 60000); };
   $("#q").oninput = renderTable; $("#hideZero").onchange = renderTable; $("#csv").onclick = exportCsv;
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => state.spend && renderAll());
   setPreset("30");

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Terra cost monitor - local dashboard server (stdlib only).
 
-Proxies Terra's Rawls spend-report API and Leonardo (runtimes/disks) using your
-gcloud credentials, normalizes the responses, and serves the dashboard UI.
+Proxies Terra's Rawls spend-report and submissions APIs, Leonardo (runtimes/disks)
+and Compute Engine (VMs in workspace projects) using your gcloud credentials, normalizes the responses, and serves the dashboard UI.
 
     python3 server.py [--billing-project NAME] [--port 8765]
 
@@ -26,6 +26,8 @@ LEO = os.environ.get("LEONARDO_URL", "https://leonardo.dsde-prod.broadinstitute.
 TERRA_UI = os.environ.get("TERRA_UI_URL", "https://app.terra.bio").rstrip("/")
 MAX_DAYS = 90          # Rawls rejects spend-report ranges longer than 90 days
 CACHE_TTL = 15 * 60    # seconds
+ACTIVITY_TTL = 60      # seconds - running jobs / VMs change quickly
+COMPUTE = "https://compute.googleapis.com/compute/v1"
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 ARGS = None
@@ -61,10 +63,10 @@ def api_get(url):
             raise RuntimeError(f"HTTP {e.code} from {url.split('?')[0]}: {body}")
 
 
-def cached(key, fn, refresh=False):
+def cached(key, fn, refresh=False, ttl=CACHE_TTL):
     with _cache_lock:
         hit = _cache.get(key)
-        if hit and not refresh and time.time() - hit[0] < CACHE_TTL:
+        if hit and not refresh and time.time() - hit[0] < ttl:
             return hit[1]
     val = fn()
     with _cache_lock:
@@ -215,6 +217,125 @@ def fetch_resources(bp):
             "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
 
 
+# ---------------------------------------------------------------- running jobs / VMs
+ACTIVE_SUBMISSION = {"Accepted", "Evaluating", "Submitting", "Submitted", "Aborting"}
+
+
+def _active_submissions(bp, w):
+    url = f"{RAWLS}/api/workspaces/{urllib.parse.quote(bp)}/{urllib.parse.quote(w['name'])}/submissions"
+    out = []
+    for s in api_get(url):
+        if s.get("status") not in ACTIVE_SUBMISSION:
+            continue
+        ent = s.get("submissionEntity") or {}
+        out.append({"submissionId": s.get("submissionId"), "status": s.get("status"),
+                    "workflowStatuses": s.get("workflowStatuses") or {},
+                    "submitter": s.get("submitter"), "submitted": s.get("submissionDate"),
+                    "method": "/".join(filter(None, [s.get("methodConfigurationNamespace"),
+                                                     s.get("methodConfigurationName")])),
+                    "entity": " ".join(filter(None, [ent.get("entityType"), ent.get("entityName")])),
+                    "comment": s.get("userComment") or "",
+                    "workspace": w["name"], "googleProject": w["googleProject"]})
+    return out
+
+
+def _machine_shape(mt):
+    """Best-effort (vCPUs, memory GB) from a GCE machine-type name; (None, None) if unknown."""
+    parts = mt.split("-")
+    if "custom" in parts:                       # [family-]custom-CPUS-MEMMB[-ext]
+        i = parts.index("custom")
+        try:
+            return int(parts[i + 1]), int(parts[i + 2]) / 1024
+        except (IndexError, ValueError):
+            return None, None
+    shared = {"e2-micro": (2, 1), "e2-small": (2, 2), "e2-medium": (2, 4),
+              "f1-micro": (1, 0.6), "g1-small": (1, 1.7)}
+    if mt in shared:
+        return shared[mt]
+    if len(parts) == 3 and parts[2].isdigit():
+        fam, cls, n = parts[0], parts[1], int(parts[2])
+        per = {"standard": 3.75 if fam == "n1" else 4, "highmem": 6.5 if fam == "n1" else 8,
+               "highcpu": 0.9 if fam == "n1" else 1}.get(cls)
+        if per:
+            return n, n * per
+    return None, None
+
+
+def _vm_kind(labels):
+    if labels.get("leonardo") == "true":
+        return "Cloud environment"
+    if "goog-batch-worker" in labels or "cromwell-workflow-id" in labels or "terra-submission-id" in labels:
+        return "Workflow task"
+    if any(k.startswith("goog-gke") for k in labels):
+        return "App (GKE node)"
+    return "Other"
+
+
+def _instances(w):
+    """All Compute Engine instances in a workspace's Google project (all zones)."""
+    url, out, tok = f"{COMPUTE}/projects/{w['googleProject']}/aggregated/instances", [], None
+    while True:
+        q = {"returnPartialSuccess": "true", "maxResults": "500"}
+        if tok:
+            q["pageToken"] = tok
+        r = api_get(url + "?" + urllib.parse.urlencode(q))
+        for scope in (r.get("items") or {}).values():
+            for i in scope.get("instances", []):
+                lab = i.get("labels") or {}
+                mt = i.get("machineType", "").split("/")[-1]
+                cpus, mem = _machine_shape(mt)
+                sch = i.get("scheduling") or {}
+                sub = lab.get("terra-submission-id", "")
+                out.append({
+                    "name": i.get("name"), "status": i.get("status"),
+                    "zone": i.get("zone", "").split("/")[-1], "machineType": mt,
+                    "vcpus": cpus, "memGb": mem,
+                    "gpus": [{"type": g.get("acceleratorType", "").split("/")[-1],
+                              "count": g.get("acceleratorCount", 1)}
+                             for g in i.get("guestAccelerators") or []],
+                    "preemptible": bool(sch.get("preemptible")) or sch.get("provisioningModel") == "SPOT",
+                    "kind": _vm_kind(lab),
+                    "submissionId": sub[len("terra-"):] if sub.startswith("terra-") else (sub or None),
+                    "workflowId": (lab.get("cromwell-workflow-id") or "").replace("cromwell-", "", 1) or None,
+                    "task": lab.get("wdl-task-name"),
+                    "subworkflow": lab.get("cromwell-sub-workflow-name"),
+                    "created": i.get("creationTimestamp"),
+                    "started": i.get("lastStartTimestamp") or i.get("creationTimestamp"),
+                    "workspace": w["name"], "googleProject": w["googleProject"]})
+        tok = r.get("nextPageToken")
+        if not tok:
+            return out
+
+
+def fetch_activity(bp):
+    """Active workflow submissions and Compute Engine VMs across the project's workspaces."""
+    ws = cached(("ws", bp), lambda: fetch_workspaces(bp))
+    visible = [w for w in ws if w.get("accessLevel") != "NO ACCESS"]
+    errors = []
+
+    def safe(fn, w, what):
+        try:
+            return fn(w)
+        except Exception as e:  # one bad workspace/project must not sink the whole view
+            errors.append({"workspace": w["name"], "what": what, "error": str(e)[:300]})
+            return []
+
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        subs_f = [ex.submit(safe, lambda w: _active_submissions(bp, w), w, "submissions") for w in visible]
+        vms_f = [ex.submit(safe, _instances, w, "vms") for w in ws]
+        subs = [s for f in subs_f for s in f.result()]
+        vms = [v for f in vms_f for v in f.result()]
+
+    return {"submissions": sorted(subs, key=lambda s: s["submitted"] or ""),
+            "vms": vms, "errors": errors,
+            "workspacesScanned": len(ws), "submissionsHidden": len(ws) - len(visible),
+            # workspaces whose submissions we could not list (no access or lookup error):
+            # their VMs cannot be matched to submissions, so must not be called orphans
+            "submissionsUnknown": sorted({w["name"] for w in ws if w not in visible} |
+                                         {e["workspace"] for e in errors if e["what"] == "submissions"}),
+            "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
 # ---------------------------------------------------------------- http handler
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
@@ -264,6 +385,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, cached(("ws", bp), lambda: fetch_workspaces(bp), refresh))
             if u.path == "/api/resources":
                 return self._json(200, cached(("res", bp), lambda: fetch_resources(bp), refresh))
+            if u.path == "/api/activity":
+                return self._json(200, cached(("act", bp), lambda: fetch_activity(bp), refresh,
+                                              ttl=ACTIVITY_TTL))
             return self._json(404, {"error": "unknown endpoint"})
         except Exception as e:  # surface upstream errors to the UI
             return self._json(502, {"error": str(e)})
