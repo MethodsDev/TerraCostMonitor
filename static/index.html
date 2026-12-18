@@ -89,6 +89,7 @@ tr.detail > td { white-space: normal; padding: 4px 8px 12px 28px; }
 .subtable h3 { font-size: 12px; margin: 10px 0 2px; color: var(--ink-2); font-weight: 600; }
 .caret { display: inline-block; width: 12px; color: var(--muted); }
 .wfs span { margin-right: 8px; }
+td.wrapcell { white-space: normal; min-width: 300px; }
 .sel-chip { display: none; font-size: 12px; margin-left: 8px; }
 .sel-chip button { border: 0; background: var(--surface-2); color: var(--ink-2); border-radius: 6px; padding: 1px 6px; cursor: pointer; font: inherit; }
 </style>
@@ -158,8 +159,10 @@ tr.detail > td { white-space: normal; padding: 4px 8px 12px 28px; }
   </div>
 
   <div class="card">
-    <h2>Cloud environments &amp; persistent disks</h2>
-    <div class="hint">From Leonardo, limited to resources <b>visible to you</b> in this billing project's workspaces. Stopped runtimes and detached disks still incur storage charges.</div>
+    <h2>Cloud environments, GCE VMs &amp; disks</h2>
+    <div class="hint">Terra cloud environments and disks from Leonardo (limited to resources <b>visible to you</b> in this billing project's workspaces), plus
+      Compute Engine VMs and unattached disks in standalone Google Cloud projects <span id="gceProjects"></span>.
+      Stopped VMs, suspended VMs and detached disks still incur storage charges. Costs are <b>rough</b> list-price estimates.</div>
     <div class="tablewrap"><table id="resTable"><thead></thead><tbody></tbody></table></div>
   </div>
 
@@ -182,7 +185,7 @@ const who = e => (e || "—").split("@")[0];
 const P = () => "project=" + encodeURIComponent(state.cfg.billingProject);
 const ago = s => { if (!s) return "—"; const d = (Date.now() - new Date(s)) / 864e5; return d < 1 ? "today" : d < 60 ? Math.floor(d) + "d ago" : d < 730 ? Math.floor(d/30) + "mo ago" : (d/365).toFixed(1) + "y ago"; };
 
-const state = { act: null, actOpen: new Set(), cfg: null, spend: null, prev: null, wsMeta: [], res: null, sel: null, sort: {k: "cost", dir: -1}, preset: "30" };
+const state = { act: null, actOpen: new Set(), cfg: null, spend: null, prev: null, wsMeta: [], res: null, sel: null, sort: {k: "cost", dir: -1}, preset: "mtd" };
 let dailyChart, topChart;
 
 async function api(path) {
@@ -218,8 +221,12 @@ async function load(refresh) {
   document.body.classList.remove("loading");
   $("#resTable tbody").innerHTML = `<tr><td class="muted">Loading…</td></tr>`;
   loadActivity(refresh);
-  api(`/api/resources?${P()}${r}`).then(res => { state.res = res; renderRes(); })
-    .catch(e => { $("#resTable tbody").innerHTML = `<tr><td class="muted">Could not load: ${e.message}</td></tr>`; });
+  state.res = state.gce = null; state.resErr = state.gceErr = null;
+  const bp = state.cfg.billingProject;
+  api(`/api/resources?${P()}${r}`).then(res => { if (bp === state.cfg.billingProject) { state.res = res; renderRes(); } })
+    .catch(e => { if (bp === state.cfg.billingProject) { state.resErr = e.message; state.res = {runtimes: [], apps: [], disks: []}; renderRes(); } });
+  api(`/api/gce?${P()}${r}`).then(g => { if (bp === state.cfg.billingProject) { state.gce = g; renderRes(); } })
+    .catch(e => { if (bp === state.cfg.billingProject) { state.gceErr = e.message; renderRes(); } });
 }
 
 function mergedWorkspaces() {
@@ -376,35 +383,78 @@ function renderTable() {
   });
 }
 
-const DISK_RATE = {"pd-standard": 0.04, "pd-balanced": 0.10, "pd-ssd": 0.17};
+// Approximate us-central1 list prices, $/GB-month (hyperdisk IOPS/throughput charges ignored).
+const DISK_RATE = {"pd-standard": 0.04, "pd-balanced": 0.10, "pd-ssd": 0.17, "pd-extreme": 0.125,
+                   "hyperdisk-balanced": 0.08, "hyperdisk-throughput": 0.05, "hyperdisk-extreme": 0.125};
+const diskMo = d => (d.sizeGb || 0) * (DISK_RATE[d.diskType] ?? 0.04);
+const gceLink = (p, path) => `https://console.cloud.google.com/compute/${path}?project=${encodeURIComponent(p)}`;
 function renderRes() {
-  const r = state.res;
-  const statusCls = s => ({Running: "running", Ready: "warn", Stopped: "", Starting: "running", Creating: "running", Error: "bad", Stopping: "warn"}[s] ?? "");
-  const rows = [
-    ...r.runtimes.map(x => ({kind: "Runtime", ...x, detail: [x.cloudService, x.machineType, x.gpu].filter(Boolean).join(" · "), est: null})),
-    ...r.apps.map(x => ({kind: "App", ...x, detail: x.appType, est: null})),
-    ...r.disks.map(x => ({kind: "Disk", ...x, detail: `${x.sizeGb} GB ${x.diskType || ""}`, est: (x.sizeGb || 0) * (DISK_RATE[x.diskType] ?? 0.04)})),
-  ].sort((a, b) => (b.status === "Running") - (a.status === "Running") || String(a.workspace).localeCompare(b.workspace));
-  $("#resTable thead").innerHTML = `<tr><th>Type</th><th>Status</th><th>Workspace</th><th>Details</th><th class="num">Est. storage $/mo</th><th>Creator</th><th>Created</th><th>Last accessed</th></tr>`;
-  $("#resTable tbody").innerHTML = rows.map(x => `<tr style="cursor:default"><td>${x.kind}</td><td><span class="pill ${statusCls(x.status)}">${x.status}</span></td>
-    <td>${x.workspace}</td><td class="muted">${x.detail || "—"}</td><td class="num">${x.est != null ? fmt$(x.est) : "—"}</td>
-    <td class="muted" title="${x.creator || ""}">${who(x.creator)}</td><td class="muted">${ago(x.created)}</td>
-    <td class="muted" title="${x.accessed || ""}">${ago(x.accessed)}</td></tr>`).join("")
-    || `<tr><td colspan="8" class="muted">No cloud environments or disks visible.</td></tr>`;
-  const running = r.runtimes.filter(x => x.status === "Running").length;
-  const diskMo = r.disks.reduce((a, x) => a + (x.sizeGb || 0) * (DISK_RATE[x.diskType] ?? 0.04), 0);
+  const r = state.res, g = state.gce;
+  if (!r && !g) return;
+  const statusCls = s => ({Running: "running", Ready: "warn", Stopped: "", Starting: "running", Creating: "running", Error: "bad", Stopping: "warn",
+    RUNNING: "running", PROVISIONING: "running", STAGING: "running", STOPPING: "warn", SUSPENDING: "warn", SUSPENDED: "warn", REPAIRING: "bad"}[s] ?? "");
+  const isLive = x => x.status === "Running" || LIVE_VM.has(x.status);
+  const rows = [];
+  if (r) rows.push(
+    ...r.runtimes.map(x => ({kind: "Runtime", ...x, where: esc(x.workspace), detail: esc([x.cloudService, x.machineType, x.gpu].filter(Boolean).join(" · ")), est: null})),
+    ...r.apps.map(x => ({kind: "App", ...x, where: esc(x.workspace), detail: esc(x.appType), est: null})),
+    ...r.disks.map(x => ({kind: "Disk", ...x, where: esc(x.workspace), detail: `${x.sizeGb} GB ${esc(x.diskType || "")}`, est: diskMo(x)})));
+  let gceDiskMo = 0, gceRunning = [], gceHr = 0;
+  if (g) {
+    const attached = {};   // project/zone/vm -> disks
+    g.disks.forEach(d => { gceDiskMo += diskMo(d); d.users.forEach(u => (attached[`${d.googleProject}/${d.zone}/${u}`] ||= []).push(d)); });
+    for (const v of g.vms) {
+      const ds = attached[`${v.googleProject}/${v.zone}/${v.name}`] || [], dGb = ds.reduce((t, d) => t + d.sizeGb, 0);
+      const live = LIVE_VM.has(v.status), hr = live ? vmHourly(v) : null;
+      if (live) { gceRunning.push(v); gceHr += hr || 0; }
+      const shape = v.vcpus != null ? ` (${v.vcpus} vCPU, ${+v.memGb.toFixed(1)} GB)` : "";
+      rows.push({kind: "GCE VM", status: v.status, name: v.name,
+        where: `<a href="${gceLink(v.googleProject, "instances")}" target="_blank" rel="noopener">GCP: ${esc(v.googleProject)}</a>`,
+        detail: `<b style="color:var(--ink)">${esc(v.name)}</b> · ${esc(v.machineType)}${shape}${v.gpus.map(x => ` + ${x.count}× ${esc(x.type)}`).join("")}`
+          + `${v.preemptible ? " · spot" : ""}${dGb ? ` · ${dGb.toLocaleString()} GB disk` : ""}${v.localSsdGb ? ` · ${v.localSsdGb} GB local SSD` : ""}`,
+        hr, est: ds.reduce((t, d) => t + diskMo(d), 0), created: v.created,
+        lastUsed: live ? null : v.stopped, liveFor: live ? v.started : null});
+    }
+    g.disks.filter(d => !d.users.length).forEach(d => rows.push({kind: "GCE disk", status: "Unattached", name: d.name,
+      where: `<a href="${gceLink(d.googleProject, "disks")}" target="_blank" rel="noopener">GCP: ${esc(d.googleProject)}</a>`,
+      detail: `<b style="color:var(--ink)">${esc(d.name)}</b> · ${d.sizeGb.toLocaleString()} GB ${esc(d.diskType)}`, est: diskMo(d), created: d.created, lastUsed: d.lastDetach}));
+  }
+  rows.sort((a, b) => isLive(b) - isLive(a) || (b.kind === "GCE VM") - (a.kind === "GCE VM") || (b.est || 0) - (a.est || 0));
+  $("#resTable thead").innerHTML = `<tr style="cursor:default"><th>Type</th><th>Status</th><th>Workspace / project</th><th>Details</th><th class="num">Est. $/hr</th><th class="num">Est. storage $/mo</th><th>Creator</th><th>Created</th><th>Last used</th></tr>`;
+  const lastUsed = x => x.liveFor ? `running ${dur(x.liveFor)}` : x.kind === "GCE VM" || x.kind === "GCE disk" ? ago(x.lastUsed) : ago(x.accessed);
+  $("#resTable tbody").innerHTML = rows.map(x => `<tr style="cursor:default"><td>${x.kind}</td><td><span class="pill ${statusCls(x.status)}">${esc(x.status)}</span></td>
+    <td>${x.where}</td><td class="muted wrapcell">${x.detail || "—"}</td><td class="num">${x.hr != null ? `<b>${fmt$(x.hr)}</b>` : "—"}</td><td class="num">${x.est ? fmt$(x.est) : "—"}</td>
+    <td class="muted" title="${esc(x.creator)}">${x.creator ? esc(who(x.creator)) : "—"}</td><td class="muted">${ago(x.created)}</td>
+    <td class="muted" title="${esc(x.lastUsed || x.accessed || x.liveFor)}">${lastUsed(x)}</td></tr>`).join("")
+    || `<tr><td colspan="9" class="muted">No cloud environments, VMs or disks visible.</td></tr>`;
+  const errs = [state.resErr && "Terra cloud environments could not be loaded: " + state.resErr, state.gceErr && "Compute Engine VMs could not be loaded: " + state.gceErr,
+    ...(g ? g.errors.map(e => `GCP project ${e.project}: ${e.error}`) : [])].filter(Boolean);
+  if (errs.length) $("#resTable tbody").insertAdjacentHTML("afterbegin", `<tr><td colspan="9" class="up">${errs.map(esc).join("<br>")}</td></tr>`);
+  if (!g && !state.gceErr) $("#resTable tbody").insertAdjacentHTML("beforeend", `<tr><td colspan="9" class="muted">Loading Compute Engine VMs…</td></tr>`);
+  $("#gceProjects").textContent = g ? (g.projects.length ? `(${g.projects.join(", ")})` : `(none found: start the server with --gcp-project to add some)`) : "";
+  const parts = [];
+  if (r) {
+    const leoRunning = r.runtimes.filter(x => x.status === "Running").length, leoDiskMo = r.disks.reduce((t, x) => t + diskMo(x), 0);
+    parts.push(`${leoRunning} of ${r.runtimes.length} Terra runtimes running · ${r.disks.length} Terra disks (~${fmt$(leoDiskMo, 0)}/mo)`);
+  }
+  if (g && g.projects.length) {
+    const gb = g.disks.reduce((t, d) => t + d.sizeGb, 0);
+    parts.push(`${gceRunning.length} of ${g.vms.length} GCE VMs running (≈ ${fmt$(gceHr)}/hr) · ${g.disks.length} GCE disks, ${(gb / 1024).toFixed(1)} TB (~${fmt$(gceDiskMo, 0)}/mo)`);
+  }
   $("#resTable").closest(".card").querySelector("h2").innerHTML =
-    `Cloud environments &amp; persistent disks <span class="sub" style="font-weight:400">· ${running} running · ${r.runtimes.length} runtimes · ${r.disks.length} disks (~${fmt$(diskMo, 0)}/mo)</span>`;
+    `Cloud environments, GCE VMs &amp; disks <span class="sub" style="font-weight:400">· ${parts.join(" · ")}</span>`;
 }
 
 // ---- running jobs & VMs
 // Approximate us-central1 on-demand list prices ($/hr). Rough guide only: region, custom-machine
 // premiums, sustained/committed-use discounts and disks are ignored.
-const VCPU_HR = {n1: 0.031611, n2: 0.031611, n2d: 0.027502, e2: 0.021811, c2: 0.03398, c2d: 0.029563};
-const MEM_GB_HR = {n1: 0.004237, n2: 0.004237, n2d: 0.003686, e2: 0.002923, c2: 0.00455, c2d: 0.003959};
+const VCPU_HR = {n1: 0.031611, n2: 0.031611, n2d: 0.027502, e2: 0.021811, c2: 0.03398, c2d: 0.029563,
+                 c3: 0.03465, c4: 0.03465, c3d: 0.030134, t2d: 0.027502, a2: 0.031611};
+const MEM_GB_HR = {n1: 0.004237, n2: 0.004237, n2d: 0.003686, e2: 0.002923, c2: 0.00455, c2d: 0.003959,
+                   c3: 0.003938, c4: 0.003938, c3d: 0.004039, t2d: 0.003686, a2: 0.004237};
 const SPOT_FACTOR = 0.22;   // preemptible/spot is very roughly ~20-30% of on-demand
 const GPU_HR = {"nvidia-tesla-t4": 0.35, "nvidia-tesla-p4": 0.60, "nvidia-tesla-p100": 1.46, "nvidia-tesla-v100": 2.48,
-                "nvidia-tesla-k80": 0.45, "nvidia-l4": 0.56, "nvidia-tesla-a100": 2.93};
+                "nvidia-tesla-k80": 0.45, "nvidia-l4": 0.56, "nvidia-tesla-a100": 2.93, "nvidia-a100-80gb": 3.93};
 const LIVE_VM = new Set(["RUNNING", "PROVISIONING", "STAGING", "STOPPING", "SUSPENDING", "REPAIRING"]);
 const ACT_SUB = new Set(["Accepted", "Evaluating", "Submitting", "Submitted", "Aborting"]);
 function vmHourly(v) {
@@ -544,7 +594,7 @@ function setPreset(p) {
   if (fromUrl && state.cfg.billingProjects.some(p => p.name === fromUrl)) state.cfg.billingProject = fromUrl;
   sel.value = state.cfg.billingProject;
   sel.onchange = () => {
-    state.cfg.billingProject = sel.value; state.sel = null; state.res = null; state.actOpen.clear();
+    state.cfg.billingProject = sel.value; state.sel = null; state.res = null; state.gce = null; state.actOpen.clear();
     history.replaceState(null, "", "?project=" + encodeURIComponent(sel.value)); load(false);
   };
   $("#end").max = state.cfg.today;
@@ -556,7 +606,7 @@ function setPreset(p) {
   $("#actAuto").onchange = () => { clearInterval(actTimer); if ($("#actAuto").checked) actTimer = setInterval(() => loadActivity(false), 60000); };
   $("#q").oninput = renderTable; $("#hideZero").onchange = renderTable; $("#csv").onclick = exportCsv;
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => state.spend && renderAll());
-  setPreset("30");
+  setPreset("mtd");
 })();
 </script>
 </body>

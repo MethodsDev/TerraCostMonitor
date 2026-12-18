@@ -18,9 +18,9 @@ It shows daily cost trends, per-workspace and per-category breakdowns, and cloud
 | **Top workspaces** | The 10 most expensive workspaces in the period, split by category. Click a bar to drill in. |
 | **Workspace table** | Sortable and searchable, with cost per category, share of total, a daily-trend sparkline, creator, last-modified date and a link to the workspace in Terra. Can include $0 (idle) workspaces. Exportable to CSV. |
 | **Running jobs & VMs** | Live view, per workspace, of active workflow submissions (with queued/running/failed workflow counts, submitter, method config and a link to the job history) and the Compute Engine VMs currently running in each workspace's Google project: vCPUs, memory, GPUs, spot/on-demand and the WDL task each Batch worker VM is running. Includes a **rough** $/hr burn estimate from approximate list prices, and flags workflow VMs whose submission is no longer active. Refreshes on demand or every 60 s. |
-| **Cloud environments & disks** | Jupyter/RStudio runtimes, apps and persistent disks in the project's workspaces, with status, machine type, age, last access and estimated monthly disk storage cost. |
+| **Cloud environments, GCE VMs & disks** | Jupyter/RStudio runtimes, apps and persistent disks in the project's workspaces, with status, machine type, age, last access and estimated monthly disk storage cost. Also every Compute Engine VM (running, suspended or stopped) and unattached disk in standalone Google Cloud projects, such as VMs you created yourself outside Terra, with machine shape, GPUs, attached disk size, a rough $/hr while running and the monthly storage cost of their disks. |
 
-Date presets: 7d, 30d, this month (1st of the month through yesterday), last month, 90d, 6 months and 1 year, or any custom range.
+Date presets: 7d, 30d, this month (1st of the month through yesterday; the default), last month, 90d, 6 months and 1 year, or any custom range.
 
 ---
 
@@ -48,10 +48,14 @@ Then open **http://127.0.0.1:8765**. Press `Ctrl-C` to stop the server.
 ### Options
 
 ```text
-python3 server.py [--billing-project NAME] [--port PORT] [--host HOST]
+python3 server.py [--billing-project NAME] [--gcp-project PROJECT ...] [--port PORT] [--host HOST]
 
   --billing-project  Billing project selected on load
                      (default: $TERRA_BILLING_PROJECT, else the first project you own)
+  --gcp-project      Extra standalone Google Cloud project whose VMs and disks to show
+                     (repeatable; default: $TERRA_GCP_PROJECTS, comma-separated). A project
+                     with the same name as the selected billing project is always included
+                     if it exists and you can list its VMs.
   --port             Port to listen on (default 8765)
   --host             Bind address (default 127.0.0.1)
 ```
@@ -65,6 +69,7 @@ You can also bookmark a specific project with `http://127.0.0.1:8765/?project=<b
 | Variable | Default | Purpose |
 |---|---|---|
 | `TERRA_BILLING_PROJECT` | *(none)* | Default billing project |
+| `TERRA_GCP_PROJECTS` | *(none)* | Comma-separated standalone Google Cloud projects whose VMs and disks to show |
 | `RAWLS_URL` | `https://rawls.dsde-prod.broadinstitute.org` | Terra workspace/billing API |
 | `LEONARDO_URL` | `https://leonardo.dsde-prod.broadinstitute.org` | Terra cloud-environment API |
 | `TERRA_UI_URL` | `https://app.terra.bio` | Base URL for workspace links |

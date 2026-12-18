@@ -2,7 +2,8 @@
 """Terra cost monitor - local dashboard server (stdlib only).
 
 Proxies Terra's Rawls spend-report and submissions APIs, Leonardo (runtimes/disks)
-and Compute Engine (VMs in workspace projects) using your gcloud credentials, normalizes the responses, and serves the dashboard UI.
+and Compute Engine (VMs in workspace projects and standalone GCP projects) using
+your gcloud credentials, normalizes the responses, and serves the dashboard UI.
 
     python3 server.py [--billing-project NAME] [--port 8765]
 
@@ -261,6 +262,22 @@ def _machine_shape(mt):
     return None, None
 
 
+_mt_cache = {}
+
+
+def _machine_info(project, zone, mt):
+    """(vCPUs, memory GB, [built-in GPUs]) for a machine type: exact from the API, else parsed."""
+    if mt not in _mt_cache:
+        try:
+            r = api_get(f"{COMPUTE}/projects/{project}/zones/{zone}/machineTypes/{mt}")
+            _mt_cache[mt] = (r.get("guestCpus"), r.get("memoryMb", 0) / 1024,
+                             [{"type": a.get("guestAcceleratorType"), "count": a.get("guestAcceleratorCount", 1)}
+                              for a in r.get("accelerators") or []])
+        except Exception:
+            return (*_machine_shape(mt), [])  # don't cache failures
+    return _mt_cache[mt]
+
+
 def _vm_kind(labels):
     if labels.get("leonardo") == "true":
         return "Cloud environment"
@@ -271,40 +288,51 @@ def _vm_kind(labels):
     return "Other"
 
 
-def _instances(w):
-    """All Compute Engine instances in a workspace's Google project (all zones)."""
-    url, out, tok = f"{COMPUTE}/projects/{w['googleProject']}/aggregated/instances", [], None
+def _aggregated(project, kind):
+    """All items of an aggregated Compute Engine list (instances, disks) across zones."""
+    url, out, tok = f"{COMPUTE}/projects/{project}/aggregated/{kind}", [], None
     while True:
         q = {"returnPartialSuccess": "true", "maxResults": "500"}
         if tok:
             q["pageToken"] = tok
         r = api_get(url + "?" + urllib.parse.urlencode(q))
         for scope in (r.get("items") or {}).values():
-            for i in scope.get("instances", []):
-                lab = i.get("labels") or {}
-                mt = i.get("machineType", "").split("/")[-1]
-                cpus, mem = _machine_shape(mt)
-                sch = i.get("scheduling") or {}
-                sub = lab.get("terra-submission-id", "")
-                out.append({
-                    "name": i.get("name"), "status": i.get("status"),
-                    "zone": i.get("zone", "").split("/")[-1], "machineType": mt,
-                    "vcpus": cpus, "memGb": mem,
-                    "gpus": [{"type": g.get("acceleratorType", "").split("/")[-1],
-                              "count": g.get("acceleratorCount", 1)}
-                             for g in i.get("guestAccelerators") or []],
-                    "preemptible": bool(sch.get("preemptible")) or sch.get("provisioningModel") == "SPOT",
-                    "kind": _vm_kind(lab),
-                    "submissionId": sub[len("terra-"):] if sub.startswith("terra-") else (sub or None),
-                    "workflowId": (lab.get("cromwell-workflow-id") or "").replace("cromwell-", "", 1) or None,
-                    "task": lab.get("wdl-task-name"),
-                    "subworkflow": lab.get("cromwell-sub-workflow-name"),
-                    "created": i.get("creationTimestamp"),
-                    "started": i.get("lastStartTimestamp") or i.get("creationTimestamp"),
-                    "workspace": w["name"], "googleProject": w["googleProject"]})
+            out.extend(scope.get(kind, []))
         tok = r.get("nextPageToken")
         if not tok:
             return out
+
+
+def _vm_record(i, project, workspace):
+    lab = i.get("labels") or {}
+    zone = i.get("zone", "").split("/")[-1]
+    mt = i.get("machineType", "").split("/")[-1]
+    cpus, mem, builtin_gpus = _machine_info(project, zone, mt)
+    sch = i.get("scheduling") or {}
+    sub = lab.get("terra-submission-id", "")
+    gpus = [{"type": g.get("acceleratorType", "").split("/")[-1], "count": g.get("acceleratorCount", 1)}
+            for g in i.get("guestAccelerators") or []] or builtin_gpus
+    return {
+        "name": i.get("name"), "status": i.get("status"), "zone": zone, "machineType": mt,
+        "vcpus": cpus, "memGb": mem, "gpus": gpus,
+        "preemptible": bool(sch.get("preemptible")) or sch.get("provisioningModel") == "SPOT",
+        "kind": _vm_kind(lab),
+        "submissionId": sub[len("terra-"):] if sub.startswith("terra-") else (sub or None),
+        "workflowId": (lab.get("cromwell-workflow-id") or "").replace("cromwell-", "", 1) or None,
+        "task": lab.get("wdl-task-name"),
+        "subworkflow": lab.get("cromwell-sub-workflow-name"),
+        "created": i.get("creationTimestamp"),
+        "started": i.get("lastStartTimestamp") or i.get("creationTimestamp"),
+        "stopped": i.get("lastStopTimestamp") or i.get("lastSuspendedTimestamp"),
+        "localSsdGb": sum(int(d.get("diskSizeGb") or 0) for d in i.get("disks") or []
+                          if d.get("type") == "SCRATCH"),
+        "workspace": workspace, "googleProject": project}
+
+
+def _instances(w):
+    """All Compute Engine instances in a workspace's Google project (all zones)."""
+    return [_vm_record(i, w["googleProject"], w["name"])
+            for i in _aggregated(w["googleProject"], "instances")]
 
 
 def fetch_activity(bp):
@@ -333,6 +361,46 @@ def fetch_activity(bp):
             # their VMs cannot be matched to submissions, so must not be called orphans
             "submissionsUnknown": sorted({w["name"] for w in ws if w not in visible} |
                                          {e["workspace"] for e in errors if e["what"] == "submissions"}),
+            "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+# ---------------------------------------------------------------- standalone GCE projects
+def _gce_project(project):
+    """VMs and disks in one ordinary (non-workspace) Google Cloud project."""
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        fi = ex.submit(_aggregated, project, "instances")
+        fd = ex.submit(_aggregated, project, "disks")
+        instances, disks = fi.result(), fd.result()
+    vms = [_vm_record(i, project, None) for i in instances]
+    out_disks = [{"name": d.get("name"), "zone": d.get("zone", "").split("/")[-1],
+                  "sizeGb": int(d.get("sizeGb") or 0), "diskType": d.get("type", "").split("/")[-1],
+                  "status": d.get("status"),
+                  "users": [u.split("/")[-1] for u in d.get("users") or []],
+                  "created": d.get("creationTimestamp"),
+                  "lastAttach": d.get("lastAttachTimestamp"), "lastDetach": d.get("lastDetachTimestamp"),
+                  "googleProject": project} for d in disks]
+    return vms, out_disks
+
+
+def fetch_gce(bp):
+    """VMs and disks in standalone Google Cloud projects: the one named like the billing
+    project (if it exists and you can list it) plus any given with --gcp-project."""
+    extra = list(dict.fromkeys(ARGS.gcp_project or []))
+    projects = list(dict.fromkeys([bp] + extra))
+    vms, disks, errors, scanned = [], [], [], []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {p: ex.submit(_gce_project, p) for p in projects}
+        for p, f in futs.items():
+            try:
+                v, d = f.result()
+                vms += v
+                disks += d
+                scanned.append(p)
+            except Exception as e:
+                # a same-named project is only a guess: no access / no such project is not an error
+                if p in extra:
+                    errors.append({"project": p, "error": str(e)[:300]})
+    return {"projects": scanned, "vms": vms, "disks": disks, "errors": errors,
             "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
 
 
@@ -385,6 +453,9 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, cached(("ws", bp), lambda: fetch_workspaces(bp), refresh))
             if u.path == "/api/resources":
                 return self._json(200, cached(("res", bp), lambda: fetch_resources(bp), refresh))
+            if u.path == "/api/gce":
+                return self._json(200, cached(("gce", bp), lambda: fetch_gce(bp), refresh,
+                                              ttl=ACTIVITY_TTL))
             if u.path == "/api/activity":
                 return self._json(200, cached(("act", bp), lambda: fetch_activity(bp), refresh,
                                               ttl=ACTIVITY_TTL))
@@ -399,6 +470,11 @@ def main():
     ap.add_argument("--billing-project", default=os.environ.get("TERRA_BILLING_PROJECT"),
                     help="billing project selected on load (default: $TERRA_BILLING_PROJECT, "
                          "else the first one you own)")
+    env_gcp = [p for p in os.environ.get("TERRA_GCP_PROJECTS", "").replace(",", " ").split() if p]
+    ap.add_argument("--gcp-project", action="append", default=env_gcp, metavar="PROJECT",
+                    help="extra standalone Google Cloud project whose VMs and disks to show "
+                         "(repeatable; default: $TERRA_GCP_PROJECTS, comma-separated). A project "
+                         "named like the billing project is included automatically if you can list it.")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1",
                     help="bind address (default localhost only - the server uses YOUR credentials)")
