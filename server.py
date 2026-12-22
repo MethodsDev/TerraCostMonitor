@@ -49,11 +49,15 @@ def get_token(force=False):
         return _token["value"]
 
 
-def api_get(url):
+def api_get(url, quota_project=None):
+    """GET JSON as the gcloud user. quota_project bills the API quota to that project
+    instead of gcloud's shared default client project (which is often rate-limited)."""
     for attempt in (0, 1):
-        req = urllib.request.Request(url, headers={
-            "Authorization": "Bearer " + get_token(force=attempt == 1),
-            "Accept": "application/json"})
+        headers = {"Authorization": "Bearer " + get_token(force=attempt == 1),
+                   "Accept": "application/json"}
+        if quota_project:
+            headers["x-goog-user-project"] = quota_project
+        req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
                 return json.loads(r.read())
@@ -93,9 +97,12 @@ def _fetch_chunk(bp, s, e):
 
 
 def fetch_spend(bp, start, end):
-    """Return normalized spend: totals, per-day by category, per-workspace."""
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    """Return normalized spend: totals, per-day by category, per-workspace, plus raw daily
+    usage of standalone (non-Terra) Google Cloud projects for cost estimation."""
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        fs = ex.submit(fetch_standalone_usage, bp, start, end)
         parts = list(ex.map(lambda c: _fetch_chunk(bp, *c), list(_chunks(start, end))))
+        standalone = fs.result()
 
     f = float
     total = {"cost": 0.0, "credits": 0.0}
@@ -149,6 +156,7 @@ def fetch_spend(bp, start, end):
     return {"billingProject": bp, "start": start.isoformat(), "end": end.isoformat(),
             "total": total, "categories": sorted(categories), "daily": days,
             "workspaces": sorted(ws.values(), key=lambda w: -w["cost"]),
+            "standalone": standalone,
             "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
 
 
@@ -313,7 +321,7 @@ def _vm_record(i, project, workspace):
     gpus = [{"type": g.get("acceleratorType", "").split("/")[-1], "count": g.get("acceleratorCount", 1)}
             for g in i.get("guestAccelerators") or []] or builtin_gpus
     return {
-        "name": i.get("name"), "status": i.get("status"), "zone": zone, "machineType": mt,
+        "id": i.get("id"), "name": i.get("name"), "status": i.get("status"), "zone": zone, "machineType": mt,
         "vcpus": cpus, "memGb": mem, "gpus": gpus,
         "preemptible": bool(sch.get("preemptible")) or sch.get("provisioningModel") == "SPOT",
         "kind": _vm_kind(lab),
@@ -402,6 +410,105 @@ def fetch_gce(bp):
                     errors.append({"project": p, "error": str(e)[:300]})
     return {"projects": scanned, "vms": vms, "disks": disks, "errors": errors,
             "fetchedAt": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+# ---------------------------------------------------------------- standalone usage history
+MONITORING = "https://monitoring.googleapis.com/v3"
+
+
+def _z(d):
+    return dt.datetime.combine(d, dt.time(), tzinfo=dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _timeseries(project, metric, start, end, aligner, group_by):
+    """Daily (UTC) time series for one project, grouped by the given fields.
+    Returns [(labels dict, {date: value})]."""
+    q = {"filter": f'metric.type="{metric}" AND resource.labels.project_id="{project}"',
+         "interval.startTime": _z(start), "interval.endTime": _z(end + dt.timedelta(days=1)),
+         "aggregation.alignmentPeriod": "86400s", "aggregation.perSeriesAligner": aligner,
+         "aggregation.crossSeriesReducer": "REDUCE_SUM", "aggregation.groupByFields": group_by,
+         "pageSize": "1000"}
+    out, tok = [], None
+    while True:
+        if tok:
+            q["pageToken"] = tok
+        r = api_get(f"{MONITORING}/projects/{project}/timeSeries?" + urllib.parse.urlencode(q, doseq=True),
+                    quota_project=project)
+        for t in r.get("timeSeries", []):
+            lab = {**(t.get("metric", {}).get("labels") or {}), **(t.get("resource", {}).get("labels") or {}),
+                   **((t.get("metadata") or {}).get("systemLabels") or {})}
+            if lab.get("project_id", project) != project:   # metrics scope may include other projects
+                continue
+            vals = {}
+            for pt in t.get("points", []):
+                v = pt["value"]
+                # the point ending at midnight D+1 covers day D
+                day = (dt.datetime.fromisoformat(pt["interval"]["endTime"].replace("Z", "+00:00"))
+                       - dt.timedelta(seconds=1)).date().isoformat()
+                vals[day] = float(v.get("doubleValue", v.get("int64Value", 0)))
+            out.append((lab, vals))
+        tok = r.get("nextPageToken")
+        if not tok:
+            return out
+
+
+def _snapshots(project):
+    url, out, tok = f"{COMPUTE}/projects/{project}/global/snapshots", [], None
+    while True:
+        q = {"maxResults": "500"}
+        if tok:
+            q["pageToken"] = tok
+        r = api_get(url + "?" + urllib.parse.urlencode(q))
+        out += [{"name": x.get("name"), "storageGb": int(x.get("storageBytes") or 0) / 2**30,
+                 "type": x.get("snapshotType") or "STANDARD", "created": x.get("creationTimestamp")}
+                for x in r.get("items", [])]
+        tok = r.get("nextPageToken")
+        if not tok:
+            return out
+
+
+def _standalone_project_usage(project, start, end, current):
+    """Daily usage for one standalone project: VM hours (incl. deleted VMs, from Cloud Monitoring),
+    bucket GiB by storage class (Cloud Monitoring), plus current disks and snapshots."""
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        fu = ex.submit(_timeseries, project, "compute.googleapis.com/instance/uptime", start, end, "ALIGN_SUM",
+                       ["metric.label.instance_name", "resource.label.instance_id", "resource.label.zone",
+                        "metadata.system_labels.machine_type"])
+        fb = ex.submit(_timeseries, project, "storage.googleapis.com/storage/total_bytes", start, end, "ALIGN_MEAN",
+                       ["resource.label.bucket_name", "metric.label.storage_class"])
+        fsn = ex.submit(_snapshots, project)
+        uptime, buckets, snaps = fu.result(), fb.result(), fsn.result()
+    by_id = {v.get("id"): v for v in current["vms"] if v["googleProject"] == project}
+    vms = []
+    for lab, vals in uptime:
+        mt, zone = lab.get("machine_type") or "", lab.get("zone") or ""
+        cur = by_id.get(lab.get("instance_id"))
+        cpus, mem, gpus = cur and (cur["vcpus"], cur["memGb"], cur["gpus"]) or _machine_info(project, zone, mt)
+        vms.append({"name": lab.get("instance_name"), "zone": zone, "machineType": mt,
+                    "vcpus": cpus, "memGb": mem, "gpus": gpus, "exists": bool(cur),
+                    "preemptible": bool(cur and cur["preemptible"]),
+                    "hours": {d: round(v / 3600, 3) for d, v in vals.items() if v}})
+    gcs = [{"bucket": lab.get("bucket_name"), "storageClass": lab.get("storage_class"),
+            "gib": {d: v / 2**30 for d, v in vals.items()}} for lab, vals in buckets]
+    days = sorted({d for x in vms for d in x["hours"]} | {d for x in gcs for d in x["gib"]})
+    return {"vms": vms, "gcs": gcs, "snapshots": snaps,
+            "disks": [d for d in current["disks"] if d["googleProject"] == project],
+            "firstDay": days[0] if days else None}
+
+
+def fetch_standalone_usage(bp, start, end):
+    """Raw daily usage of the standalone projects shown in the GCE panel (the dashboard prices it)."""
+    try:
+        current = cached(("gce", bp), lambda: fetch_gce(bp), ttl=ACTIVITY_TTL)
+    except Exception as e:
+        return {"projects": [], "error": str(e)[:300]}
+    out = {"projects": current["projects"], "byProject": {}, "errors": []}
+    for project in current["projects"]:
+        try:
+            out["byProject"][project] = _standalone_project_usage(project, start, end, current)
+        except Exception as e:  # never sink the Terra spend report
+            out["errors"].append({"project": project, "error": str(e)[:300]})
+    return out
 
 
 # ---------------------------------------------------------------- http handler

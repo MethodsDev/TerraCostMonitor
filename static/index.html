@@ -11,7 +11,7 @@
   --page: #f9f9f7; --surface: #fcfcfb; --surface-2: #f3f2ef;
   --ink: #0b0b0b; --ink-2: #52514e; --muted: #898781;
   --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.10);
-  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #6a4ce2;
   --good: #0ca30c; --good-text: #006300; --warning: #fab219; --serious: #ec835a; --critical: #d03b3b;
   --accent: #2a78d6;
 }
@@ -21,7 +21,7 @@
     --page: #0d0d0d; --surface: #1a1a19; --surface-2: #232321;
     --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
     --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
-    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --good-text: #0ca30c; --accent: #3987e5;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #9887ef; --good-text: #0ca30c; --accent: #3987e5;
   }
 }
 :root[data-theme="dark"] {
@@ -29,7 +29,7 @@
   --page: #0d0d0d; --surface: #1a1a19; --surface-2: #232321;
   --ink: #f0efec; --ink-2: #c3c2b7; --muted: #898781;
   --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.10);
-  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --good-text: #0ca30c; --accent: #3987e5;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #9887ef; --good-text: #0ca30c; --accent: #3987e5;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--page); color: var(--ink);
@@ -119,7 +119,7 @@ td.wrapcell { white-space: normal; min-width: 300px; }
   <div class="grid two">
     <div class="card">
       <h2>Daily spend <span class="sel-chip" id="selchip"></span></h2>
-      <div class="hint" id="dailyhint">Cost (before credits) by category. The most recent ~2 days are incomplete (billing export lag).</div>
+      <div class="hint" id="dailyhint">Terra cost (before credits) by category, plus a hatched estimate for standalone Google Cloud projects. The most recent ~2 days of Terra data are incomplete (billing export lag).</div>
       <div class="legend" id="dailyLegend"></div>
       <div class="chartbox"><canvas id="daily"></canvas></div>
     </div>
@@ -174,7 +174,19 @@ td.wrapcell { white-space: normal; min-width: 300px; }
 const $ = s => document.querySelector(s);
 const CAT_ORDER = ["Compute", "Storage", "Other"];
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const catColor = c => css({Compute: "--s1", Storage: "--s2", Other: "--s3"}[c] || "--muted");
+const EST = "Standalone GCP (est.)";
+const catColor = c => css({Compute: "--s1", Storage: "--s2", Other: "--s3", [EST]: "--s4"}[c] || "--muted");
+// diagonal hatch marks the estimated series (texture = secondary encoding, not color alone)
+function hatch(color) {
+  const c = document.createElement("canvas"); c.width = c.height = 8;
+  const g = c.getContext("2d"); g.fillStyle = color; g.fillRect(0, 0, 8, 8);
+  g.strokeStyle = "rgba(255,255,255,0.45)"; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(-2, 2); g.lineTo(2, -2); g.moveTo(0, 8); g.lineTo(8, 0); g.moveTo(6, 10); g.lineTo(10, 6); g.stroke();
+  return g.createPattern(c, "repeat");
+}
+const swatch = c => c === EST
+  ? `background:repeating-linear-gradient(135deg, ${catColor(c)} 0 3px, color-mix(in srgb, ${catColor(c)} 55%, white) 3px 5px)`
+  : `background:${catColor(c)}`;
 const fmt$ = (n, d) => (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString(undefined, {minimumFractionDigits: d ?? 2, maximumFractionDigits: d ?? 2});
 const fmtK = n => Math.abs(n) >= 1000 ? "$" + (n/1000).toFixed(n >= 10000 ? 0 : 1) + "k" : "$" + n.toFixed(0);
 const iso = d => d.toISOString().slice(0, 10);
@@ -241,32 +253,78 @@ function mergedWorkspaces() {
 
 function renderAll() { renderKpis(); renderDaily(); renderTop(); renderTable(); renderFoot(); }
 
+// ---- standalone (non-Terra) Google Cloud projects: daily cost estimate
+// Approximate list prices, $/GiB-month. Cloud Monitoring reports legacy class names:
+// REGIONAL = Standard in a region, MULTI_REGIONAL = Standard in a multi-region.
+const GCS_RATE = {REGIONAL: 0.020, STANDARD: 0.020, MULTI_REGIONAL: 0.026, DURABLE_REDUCED_AVAILABILITY: 0.020,
+                  NEARLINE: 0.010, COLDLINE: 0.004, ARCHIVE: 0.0012};
+const SNAP_RATE = {STANDARD: 0.05, ARCHIVE: 0.019};
+const daysInMonth = d => new Date(Date.UTC(+d.slice(0, 4), +d.slice(5, 7), 0)).getUTCDate();
+function standaloneDaily(spend) {
+  const sa = spend && spend.standalone, days = spend.daily.map(d => d.date);
+  const out = {byDay: Object.fromEntries(days.map(d => [d, {vms: 0, disks: 0, snapshots: 0, gcs: 0}])),
+               parts: {vms: 0, disks: 0, snapshots: 0, gcs: 0}, total: 0, projects: [], notes: []};
+  if (!sa) return out;
+  if (sa.error) out.notes.push(sa.error);
+  (sa.errors || []).forEach(e => out.notes.push(`${e.project}: ${e.error}`));
+  out.projects = Object.keys(sa.byProject || {});
+  for (const [proj, u] of Object.entries(sa.byProject || {})) {
+    if (u.firstDay && u.firstDay > days[0]) out.notes.push(`${proj}: monitoring history starts ${u.firstDay}; earlier days are not estimated`);
+    for (const v of u.vms) {
+      const hr = vmHourly(v); if (hr == null) continue;
+      for (const d of days) if (v.hours[d]) out.byDay[d].vms += v.hours[d] * hr;
+    }
+    for (const b of u.gcs) {
+      const rate = GCS_RATE[b.storageClass] ?? 0.02; let last = null;
+      for (const d of days) {
+        if (b.gib[d] != null) last = b.gib[d];
+        else if (!u.firstDay || d < u.firstDay) continue;   // carry the last size forward only inside the history
+        if (last != null) out.byDay[d].gcs += last * rate / daysInMonth(d);
+      }
+    }
+    for (const k of u.disks) for (const d of days) if ((k.created || "").slice(0, 10) <= d) out.byDay[d].disks += diskMo(k) / daysInMonth(d);
+    for (const k of u.snapshots) for (const d of days) if ((k.created || "").slice(0, 10) <= d)
+      out.byDay[d].snapshots += k.storageGb * (SNAP_RATE[k.type] ?? 0.05) / daysInMonth(d);
+  }
+  for (const d of days) for (const k in out.parts) { out.parts[k] += out.byDay[d][k]; out.total += out.byDay[d][k]; }
+  return out;
+}
+const estDay = (sa, d) => { const x = sa.byDay[d]; return x ? x.vms + x.disks + x.snapshots + x.gcs : 0; };
+
 function renderKpis() {
   const s = state.spend, t = s.total, n = s.daily.length;
   const net = t.cost + t.credits;
-  // run-rate: last 7 days excluding the 2 most recent (incomplete) days
+  const sa = standaloneDaily(s), all = t.cost + sa.total;
+  // run-rate: last 7 days excluding the 2 most recent (incomplete) days, Terra + standalone estimate
   const cutoff = addDays(state.cfg.today, -2);
   const complete = s.daily.filter(d => d.date < cutoff).slice(-7);
-  const rate = complete.length ? complete.reduce((a, d) => a + d.cost, 0) / complete.length : 0;
-  let delta = "";
+  const rate = complete.length ? complete.reduce((a, d) => a + d.cost + estDay(sa, d.date), 0) / complete.length : 0;
+  const deltaOf = (cur, p) => p ? (() => { const ch = (cur - p) / p * 100;
+    return `<span class="${ch > 0 ? "up" : "down"}">${ch > 0 ? "▲" : "▼"} ${Math.abs(ch).toFixed(0)}%</span> vs prior ${n}d (${fmtK(p)})`; })() : "no prior-period spend";
+  let delta = "", deltaAll = "";
   if (state.prev) {
-    const p = state.prev.total.cost, ch = p ? (t.cost - p) / p * 100 : 0;
-    delta = p ? `<span class="${ch > 0 ? "up" : "down"}">${ch > 0 ? "▲" : "▼"} ${Math.abs(ch).toFixed(0)}%</span> vs prior ${n}d (${fmtK(p)})` : "no prior-period spend";
+    delta = deltaOf(t.cost, state.prev.total.cost);
+    deltaAll = deltaOf(all, state.prev.total.cost + standaloneDaily(state.prev).total);
   }
+  const P = sa.parts, saNote = sa.projects.length
+    ? `${sa.projects.join(", ")}: VMs ${fmtK(P.vms)} · disks ${fmtK(P.disks)} · snapshots ${fmtK(P.snapshots)} · buckets ${fmtK(P.gcs)}`
+    : "no standalone projects found";
   const cats = CAT_ORDER.filter(c => s.categories.includes(c)).concat(s.categories.filter(c => !CAT_ORDER.includes(c)));
   const catTot = Object.fromEntries(cats.map(c => [c, s.daily.reduce((a, d) => a + (d.cats[c] || 0), 0)]));
+  const dot = c => `<i style="display:inline-block;width:8px;height:8px;border-radius:2px;${swatch(c)};margin-right:5px"></i>`;
   const tiles = [
-    ["Gross cost", fmt$(t.cost, 0), delta],
-    ["Net (after credits)", fmt$(net, 0), `credits ${fmt$(t.credits, 0)}`],
-    ["Avg / day", fmt$(t.cost / n, 0), `${n} days`],
-    ["Recent run-rate", fmt$(rate, 0) + "<span class='sub'>/day</span>", `≈ ${fmtK(rate * 30)}/mo · last 7 complete days`],
-    ...cats.map(c => [`<i style="display:inline-block;width:8px;height:8px;border-radius:2px;background:${catColor(c)};margin-right:5px"></i>${c}`,
-      fmt$(catTot[c], 0), `${(catTot[c] / t.cost * 100 || 0).toFixed(0)}% of gross`]),
+    ["All-in total (est.)", fmt$(all, 0), deltaAll || "Terra + standalone GCP estimate"],
+    ["Terra gross", fmt$(t.cost, 0), `${delta}${delta ? "<br>" : ""}net ${fmt$(net, 0)} after credits`],
+    [dot(EST) + "Standalone GCP (est.)", fmt$(sa.total, 0), saNote],
+    ["Avg / day (all-in)", fmt$(all / n, 0), `${n} days`],
+    ["Recent run-rate (all-in)", fmt$(rate, 0) + "<span class='sub'>/day</span>", `≈ ${fmtK(rate * 30)}/mo · last 7 complete days`],
+    ...cats.map(c => [dot(c) + c, fmt$(catTot[c], 0), `${(catTot[c] / t.cost * 100 || 0).toFixed(0)}% of Terra gross`]),
   ];
+  state.saNotes = sa.notes;
   $("#kpis").innerHTML = tiles.map(([l, v, nt]) => `<div class="card kpi"><div class="label">${l}</div><div class="value">${v}</div><div class="note">${nt}</div></div>`).join("");
 }
 
-function legend(el, cats) { el.innerHTML = cats.map(c => `<span><i style="background:${catColor(c)}"></i>${c}</span>`).join(""); }
+function legend(el, cats) { el.innerHTML = cats.map(c => `<span><i style="${swatch(c)}"></i>${c}</span>`).join(""); }
 
 const baseOpts = () => ({
   responsive: true, maintainAspectRatio: false, animation: {duration: 250},
@@ -292,10 +350,14 @@ function renderDaily() {
     $("#dailyLegend").innerHTML = "";
   } else {
     cats = CAT_ORDER.filter(c => s.categories.includes(c)).concat(s.categories.filter(c => !CAT_ORDER.includes(c)));
-    datasets = cats.map((c, ci) => ({label: c, data: s.daily.map(d => d.cats[c] || 0),
-      backgroundColor: days.map((_, i) => partial(i) ? catColor(c) + "66" : catColor(c)),
+    const sa = standaloneDaily(s);
+    if (sa.total > 0) cats = [...cats, EST];
+    datasets = cats.map((c, ci) => ({label: c,
+      data: c === EST ? days.map(d => estDay(sa, d)) : s.daily.map(d => d.cats[c] || 0),
+      backgroundColor: c === EST ? hatch(catColor(c)) : days.map((_, i) => partial(i) ? catColor(c) + "66" : catColor(c)),
       borderColor: css("--surface"), borderWidth: {top: ci < cats.length - 1 ? 1 : 0}, borderSkipped: "start",
       borderRadius: ci === cats.length - 1 ? {topLeft: 3, topRight: 3} : 0, maxBarThickness: 28}));
+    state.saChart = sa;
     chip.style.display = "none";
     legend($("#dailyLegend"), cats);
   }
@@ -304,8 +366,13 @@ function renderDaily() {
   opts.plugins.tooltip.mode = "index"; opts.plugins.tooltip.intersect = false;
   opts.plugins.tooltip.callbacks = {
     title: it => shortDate(days[it[0].dataIndex]) + (partial(it[0].dataIndex) ? "  (incomplete)" : ""),
-    label: it => ` ${it.dataset.label}: ${fmt$(it.parsed.y)}`,
-    footer: it => it.length > 1 ? `Total: ${fmt$(it.reduce((a, x) => a + x.parsed.y, 0))}` + (s.daily[it[0].dataIndex].credits ? `\nCredits: ${fmt$(s.daily[it[0].dataIndex].credits)}` : "") : ""};
+    label: it => {
+      const base = ` ${it.dataset.label}: ${fmt$(it.parsed.y)}`;
+      if (it.dataset.label !== EST || !state.saChart) return base;
+      const x = state.saChart.byDay[days[it.dataIndex]];
+      return [base, `    VMs ${fmt$(x.vms)} · disks ${fmt$(x.disks)}`, `    snapshots ${fmt$(x.snapshots)} · buckets ${fmt$(x.gcs)}`];
+    },
+    footer: it => it.length > 1 ? `Total${it.some(x => x.dataset.label === EST) ? " (all-in)" : ""}: ${fmt$(it.reduce((a, x) => a + x.parsed.y, 0))}` + (s.daily[it[0].dataIndex].credits ? `\nCredits: ${fmt$(s.daily[it[0].dataIndex].credits)}` : "") : ""};
   opts.plugins.tooltip.footerColor = css("--ink");
   opts.interaction = {mode: "index", intersect: false};
   if (dailyChart) dailyChart.destroy();
@@ -560,7 +627,9 @@ function actDetail(w, bp, isOrphan, subsUnknown) {
 }
 
 function renderFoot() {
-  $("#foot").textContent = `Spend data fetched ${new Date(state.spend.fetchedAt).toLocaleString()} (cached 15 min server-side). Costs are as reported by Terra (billing-export cost before credits); credits shown separately.`;
+  $("#foot").innerHTML = `Spend data fetched ${new Date(state.spend.fetchedAt).toLocaleString()} (cached 15 min server-side). Terra costs are as reported by Terra (billing-export cost before credits); credits shown separately. `
+    + `Standalone GCP costs are <b>estimates</b> at approximate list prices: VM hours and bucket sizes per day from Cloud Monitoring (including deleted VMs), plus current persistent disks and snapshots counted from their creation date (ones deleted during the period are missed). Network egress, storage operations and other services are not included.`
+    + (state.saNotes && state.saNotes.length ? `<br><span class="up">${state.saNotes.map(esc).join("<br>")}</span>` : "");
 }
 
 function exportCsv() {

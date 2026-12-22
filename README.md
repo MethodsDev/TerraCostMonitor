@@ -13,8 +13,8 @@ It shows daily cost trends, per-workspace and per-category breakdowns, and cloud
 
 | Panel | What it shows |
 |---|---|
-| **Summary tiles** | Cost and net cost after credits for the selected period, % change against the previous period of the same length, average per day, and a recent run-rate (last 7 complete days, projected per month). Also Compute, Storage and Other totals. |
-| **Daily spend** | Stacked daily bars by category. The most recent ~2 days are drawn faded because the billing export lags and those days are incomplete. Click a workspace to show only that workspace's daily spend. |
+| **Summary tiles** | An **all-in total (est.)**: Terra's reported cost plus an estimate for standalone Google Cloud projects (see below), with % change against the previous period of the same length. Terra gross and net cost after credits, the standalone estimate split into VMs, disks, snapshots and buckets, average per day, and a recent run-rate (last 7 complete days, projected per month). Also Terra's Compute, Storage and Other totals. |
+| **Daily spend** | Stacked daily bars by category, with the standalone-project estimate as a hatched segment on top. The most recent ~2 days are drawn faded because the billing export lags and those days are incomplete. Click a workspace to show only that workspace's daily spend. |
 | **Top workspaces** | The 10 most expensive workspaces in the period, split by category. Click a bar to drill in. |
 | **Workspace table** | Sortable and searchable, with cost per category, share of total, a daily-trend sparkline, creator, last-modified date and a link to the workspace in Terra. Can include $0 (idle) workspaces. Exportable to CSV. |
 | **Running jobs & VMs** | Live view, per workspace, of active workflow submissions (with queued/running/failed workflow counts, submitter, method config and a link to the job history) and the Compute Engine VMs currently running in each workspace's Google project: vCPUs, memory, GPUs, spot/on-demand and the WDL task each Batch worker VM is running. Includes a **rough** $/hr burn estimate from approximate list prices, and flags workflow VMs whose submission is no longer active. Refreshes on demand or every 60 s. |
@@ -75,6 +75,22 @@ You can also bookmark a specific project with `http://127.0.0.1:8765/?project=<b
 | `TERRA_UI_URL` | `https://app.terra.bio` | Base URL for workspace links |
 
 The defaults point at production Terra, so most people never need to set these.
+
+### What the totals include
+
+Terra's spend report covers only the Google projects behind Terra workspaces. A billing account often also pays for
+standalone Google Cloud projects (VMs, disks and buckets created outside Terra), which a Google Cloud budget alert
+counts but Terra does not. The dashboard estimates those from the standalone projects shown in the bottom panel:
+
+- **VMs:** hours run per day from Cloud Monitoring (`compute.googleapis.com/instance/uptime`, deleted VMs included),
+  priced by machine type.
+- **Buckets:** bytes stored per day and storage class from Cloud Monitoring (`storage.googleapis.com/storage/total_bytes`).
+- **Persistent disks and snapshots:** the current ones, counted from their creation date.
+
+Prices are approximate us-central1 list prices, kept in one table each in `static/index.html`. Not included: network
+egress, storage operations and retrieval, other services, and disks or snapshots deleted during the period. Treat the
+estimate as a guide; the Cloud Console's billing reports have the exact figures. Cloud Monitoring calls are billed to the
+standalone project's own API quota, so that project needs the Cloud Monitoring API enabled.
 
 ### Verify your setup
 
